@@ -1,4 +1,4 @@
-# 奶酪轮上的小鼠 ROLLY MOUSE · 商业重制版 v3.1（Windows 原生电脑版）
+# 奶酪轮上的小鼠 ROLLY MOUSE v3.1（Windows 原生电脑版）
 
 ![实机画面：起点门楼全景](https://raw.githubusercontent.com/uahz/rolly-mouse/main/docs/screenshots/01_start_gate.jpg)
 

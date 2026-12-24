@@ -8,7 +8,7 @@ RAYLIB_WIN_DIR ?= $(firstword $(wildcard $(ROOT)/third_party/raylib-5.5_win64_mi
 BUILD_DIR := $(ROOT)/build_linux
 WIN_BUILD_DIR := $(ROOT)/build_win
 
-UNITS := main player level materials textures mesh_builder audio ui baked_res
+UNITS := main player level materials textures mesh_builder audio ui sys_input baked_res
 PNGS := cheese_face cheese_face_n cheese_band cheese_band_n plank plank_n dark_wood rind rind_n icons icons_n fur fur_n
 CXXFLAGS := -O2 -std=c++17 -Wno-missing-field-initializers -MMD -MP
 WIN_CXX := x86_64-w64-mingw32-g++
@@ -51,7 +51,7 @@ $(WIN_BUILD_DIR)/icon_res.o: icon.rc icon.ico | $(WIN_BUILD_DIR)
 
 $(ROOT)/dist/奶酪轮上的小鼠.exe: $(WIN_OBJS)
 	@mkdir -p $(ROOT)/dist
-	$(WIN_CXX) -mwindows -static -static-libgcc -static-libstdc++ $(WIN_OBJS) -o $@ $(RAYLIB_WIN_DIR)/lib/libraylib.a -lopengl32 -lgdi32 -lwinmm -luser32 -lkernel32 -lshell32
+	$(WIN_CXX) -mwindows -static -static-libgcc -static-libstdc++ $(WIN_OBJS) -o $@ $(RAYLIB_WIN_DIR)/lib/libraylib.a -lopengl32 -lgdi32 -lwinmm -limm32 -luser32 -lkernel32 -lshell32
 
 windows: $(ROOT)/dist/奶酪轮上的小鼠.exe
 

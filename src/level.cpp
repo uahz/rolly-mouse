@@ -250,9 +250,11 @@ void AddHurdleStatic(std::vector<Obstacle>& obs, MeshBuilder& redPaintB, MeshBui
 }
 
 void AddPlatformStatic(MeshBuilder& plankB, MeshBuilder& woodB, MeshBuilder& paintB, MeshBuilder& paintRedB, const Platform& p) {
-    // Top plank slab (crosswise planks via GRAIN_X -> seams parallel to X like f_25)
+    if (p.surfType == 2) return; // crumble platforms drawn dynamically so they can break & rebuild
+    // Top plank slab (ice platforms get frosty cyan-blue tint and icy blue belt)
+    Color topCol = (p.surfType == 1) ? CColor(164, 232, 255) : CColor(244, 226, 206);
     Matrix topXf = Xf({p.x, p.top - 0.08f, p.z});
-    plankB.AddBox({p.w, 0.16f, p.d}, topXf, CColor(244, 226, 206), GRAIN_X, 1.0f / 7.0f, 1.0f / (8.0f * 0.62f));
+    plankB.AddBox({p.w, 0.16f, p.d}, topXf, topCol, GRAIN_X, 1.0f / 7.0f, 1.0f / (8.0f * 0.62f));
 
     // Dark brown skirt below plank slab
     float skirtH = std::max(0.2f, p.thick - 0.16f);
@@ -260,7 +262,7 @@ void AddPlatformStatic(MeshBuilder& plankB, MeshBuilder& woodB, MeshBuilder& pai
 
     // Accent stripe belt around skirt upper third (signature yellow belt!)
     if (p.stripe >= 0 && p.stripe <= 2) {
-        Color sc = StripeColor(p.stripe);
+        Color sc = (p.surfType == 1) ? CColor(64, 204, 255) : StripeColor(p.stripe);
         float beltH = 0.15f;
         float beltY = p.top - 0.36f;
         // Four thin outer strips (slightly proud of skirt by 1.2cm) so color stays crisp and avoids top-face overlap
@@ -539,6 +541,14 @@ void Obstacle::Step(float t, float dt) {
             angle += dx / std::max(0.1f, radius);
             break;
         }
+        case OB_BOOST_PAD:
+        case OB_SHIELD_PICKUP:
+        case OB_GLIDER_PICKUP: {
+            // extra = cooldown / respawn timer (seconds remaining). Never used as bounce timestamp.
+            if (extra > 0.0f) extra = std::max(0.0f, extra - dt);
+            curPos = {x, y, z};
+            break;
+        }
         default: {
             curPos = {x, y, z};
             break;
@@ -547,9 +557,20 @@ void Obstacle::Step(float t, float dt) {
     vel = (dt > 1e-6f) ? Vector3Scale(Vector3Subtract(curPos, prevPos), 1.0f / dt) : Vector3{0, 0, 0};
 }
 
+void Level::ResetMechanics() {
+    mechEvents.clear();
+    for (auto& p : platforms) {
+        if (p.surfType == 2) { p.crumbleTimer = -1.0f; p.respawnTimer = 0.0f; p.popScale = 1.0f; }
+    }
+    for (auto& o : obstacles) {
+        if (o.type == OB_BOOST_PAD || o.type == OB_SHIELD_PICKUP || o.type == OB_GLIDER_PICKUP) o.extra = 0.0f;
+    }
+}
+
 void Level::ResetCollectibles() {
     for (auto& s : stars) { s.taken = false; s.timer = 0.0f; }
     for (auto& r : rings) r.cooldown = 0.0f;
+    ResetMechanics();
 }
 
 void Level::Update(float t, float dt) {
@@ -564,48 +585,144 @@ void Level::Update(float t, float dt) {
         }
     }
     for (auto& r : rings) if (r.cooldown > 0.0f) r.cooldown -= dt;
+
+    // Crumble platform state machine: solid -> (triggered by player) shaking 0.80s -> broken/hidden 3.2s -> pop-in rebuild
+    for (auto& p : platforms) {
+        if (p.surfType != 2) continue;
+        if (p.respawnTimer > 0.0f) {
+            p.respawnTimer -= dt;
+            if (p.respawnTimer <= 0.0f) {
+                p.respawnTimer = 0.0f;
+                p.crumbleTimer = -1.0f;
+                p.popScale = 0.18f;
+                mechEvents.push_back({2, {p.x, p.top, p.z}});
+            }
+            p.popScale = std::min(1.0f, p.popScale + dt * 4.5f);
+        } else if (p.crumbleTimer >= 0.0f) {
+            if (p.crumbleTimer < 1e-5f) mechEvents.push_back({3, {p.x, p.top, p.z}}); // warning shake started
+            p.crumbleTimer += dt;
+            p.popScale = 1.0f;
+            if (p.crumbleTimer >= 0.80f) {
+                p.crumbleTimer = -1.0f;
+                p.respawnTimer = 3.2f;
+                mechEvents.push_back({1, {p.x, p.top, p.z}}); // platform broke
+            }
+        } else {
+            p.popScale = 1.0f;
+        }
+    }
+}
+
+void Level::GenerateFixedBalloons() {
+    fixedBalloons.clear();
+    // Precomputed once at level build: fixed position, scale, yaw and tint forever.
+    // Never animated by time, never re-rolled per frame (zero tugging/twitching, zero HUD corner clutter).
+    int seedB = (campaignWorld >= 0) ? (campaignWorld * 7 + campaignSub * 13 + 101) : (mode * 19 + 3);
+    Rng brng(4400 + seedB * 53);
+    float minZ = std::min(finishZ, -140.0f);
+    float baseSkyY = (campaignWorld >= 0) ? std::min(16.0f, finishGroundY * 0.35f) : 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        FixedBalloon fb;
+        float side = (i % 2 == 0) ? -1.0f : 1.0f;
+        // Keep lateral distance >= 46m from track center so balloons never crowd top-left/top-right HUD panels
+        float x = side * brng.Range(46.0f, 128.0f);
+        float y = baseSkyY + brng.Range(11.0f, 42.0f);
+        float z = Lerpf(18.0f, minZ - 40.0f, (float)i / 19.0f) + brng.Range(-9.0f, 9.0f);
+        fb.pos = {x, y, z};
+        fb.scale = brng.Range(0.86f, 1.32f);
+        fb.yaw = brng.Range(0.0f, 6.2831853f);
+        fb.tint = (i % 3 == 0) ? CColor(255, 220, 210) : ((i % 3 == 1) ? CColor(220, 245, 255) : CColor(255, 250, 225));
+        fixedBalloons.push_back(fb);
+    }
+}
+
+static void SpawnBoostPad(Level& lv, float x, float y, float z, float strength = 17.5f) {
+    Obstacle o; o.type = OB_BOOST_PAD; o.isStatic = false;
+    o.x = x; o.y = y; o.z = z; o.w = 3.3f; o.d = 4.8f; o.h = strength; o.extra = 0.0f;
+    o.curPos = {x, y, z}; o.prevPos = o.curPos;
+    lv.obstacles.push_back(o);
+}
+static void SpawnShieldPickup(Level& lv, float x, float y, float z) {
+    Obstacle o; o.type = OB_SHIELD_PICKUP; o.isStatic = false;
+    o.x = x; o.y = y; o.z = z; o.w = 0.9f; o.d = 0.9f; o.h = 0.9f; o.radius = 0.5f; o.extra = 0.0f;
+    o.curPos = {x, y, z}; o.prevPos = o.curPos;
+    lv.obstacles.push_back(o);
+}
+static void SpawnGliderPickup(Level& lv, float x, float y, float z) {
+    Obstacle o; o.type = OB_GLIDER_PICKUP; o.isStatic = false;
+    o.x = x; o.y = y; o.z = z; o.w = 1.1f; o.d = 0.9f; o.h = 0.8f; o.radius = 0.55f; o.extra = 0.0f;
+    o.curPos = {x, y, z}; o.prevPos = o.curPos;
+    lv.obstacles.push_back(o);
 }
 
 // ======================= WORLD CAMPAIGN DEFINITIONS =======================
-const CampaignWorldDef CAMPAIGN_WORLDS[4] = {
-    {"晴空原木港", "蓝天白云 · 原木浮台与红白门楼", "本章机制：错位红路桩阵、黄/蓝白/红白栏杆蓄力节拍与云海小浮台连跳。", CColor(244, 185, 40), 0.0f},
+const CampaignWorldDef CAMPAIGN_WORLDS[CAMPAIGN_WORLD_COUNT] = {
+    {"晴空原木港", "蓝天白云 · 原木浮台与红白门楼", "本章机制：错位红路桩阵、黄/蓝白/红白栏杆蓄力节拍与云海小浮台连跳（速度已上调）。", CColor(244, 185, 40), 0.0f},
     {"机关回廊", "午后金光 · 摆锤扫杆与滑动机关", "本章机制：红球摆锤、正反旋转扫杆、横向滑动图标箱，看准节奏穿隙而过。", CColor(72, 160, 224), 0.18f},
     {"奶酪工坊", "暖金工坊 · 蒸汽弹跳与巨型滚酪", "本章机制：弹跳奶酪垫弹上高台、定时蒸汽喷口推进、巨型芝士轮横向来回滚动。", CColor(230, 128, 44), 0.36f},
     {"暮光星环塔", "蜜桃紫夕阳 · 高空星环航线", "本章机制：夕阳云海高空浮岛、星环连锁冲刺续航（空中 Shift 穿环补充冲刺）与登高终章。", CColor(214, 84, 96), 0.95f},
+    {"极光冰海峡", "冰川蓝 · 低摩擦冰面与加速带", "新机制：冰面低摩擦易侧滑（S 纯刹车依然可靠）+ 霓虹加速带极速推进，搭配冰面护盾容错。", CColor(82, 204, 255), 0.10f},
+    {"熔心芝士火山", "熔岩橙红 · 碎裂崩塌桥与火山喷口", "新机制：踩后 0.8 秒摇晃崩塌的裂砖（3.2 秒后重生）+ 高密度滚酪与蒸汽喷口，考验果断连跳。", CColor(255, 106, 46), 0.92f},
+    {"霓虹加速星港", "粉紫霓虹 · 加速光带与星环极速航路", "新机制：连环霓虹加速带 + 星环空中接力 + 高速扫杆窄桥，把速度用到极致。", CColor(255, 96, 196), 0.72f},
+    {"奶酪王座碎星殿", "王冠金辉 · 全机制终极殿堂", "终极毕业篇：冰面、崩塌桥、滑翔翼远渡、护盾、星环、加速带与全机关混编大考。", CColor(255, 210, 64), 1.0f},
 };
 
-const CampaignSubDef CAMPAIGN_SUBS[4][4] = {
+const CampaignSubDef CAMPAIGN_SUBS[CAMPAIGN_WORLD_COUNT][CAMPAIGN_SUBS_PER_WORLD] = {
     {
-        {"起步滚轮", "宽道黄栏热身，熟悉蓄力跳与小浮台", 28.0f, 18, 1},
-        {"路桩小巷", "错位红路桩 S 弯穿插，窄桥稳住重心", 30.0f, 18, 2},
-        {"栏杆节拍", "黄低栏到红白高栏递进，练蓄力节奏", 32.0f, 20, 2},
-        {"港尾冲刺", "第一章综合小考：路桩窄桥连跳加红白栏", 34.0f, 20, 3},
+        {"起步滚轮", "宽道黄栏热身，熟悉蓄力跳与小浮台", 27.0f, 20, 1},
+        {"路桩小巷", "错位红路桩 S 弯穿插，窄桥稳住重心", 29.0f, 20, 2},
+        {"栏杆节拍", "黄低栏到红白高栏递进，练蓄力节奏", 31.0f, 22, 3},
+        {"港尾冲刺", "第一章综合小考：路桩窄桥连跳加红白栏", 33.0f, 22, 3},
     },
     {
-        {"摆锤走廊", "双摆锤交错摆动，观察空当一气冲过", 32.0f, 20, 2},
-        {"旋转扫杆", "正反双向低扫杆跳越或绕行，巧避滑块", 32.0f, 20, 3},
-        {"滑块浮桥", "图标箱波浪横移，搭配高空双子窄桥", 34.0f, 20, 3},
-        {"机关总动员", "摆锤、扫杆、滑块轮番上阵的机关大考", 38.0f, 22, 4},
+        {"摆锤走廊", "双摆锤交错摆动提速，观察空当一气冲过", 31.0f, 22, 2},
+        {"旋转扫杆", "正反双向低扫杆跳越或绕行，巧避滑块", 31.0f, 22, 3},
+        {"滑块浮桥", "图标箱波浪横移提速，搭配高空双子窄桥", 33.0f, 22, 3},
+        {"机关总动员", "摆锤、扫杆、滑块轮番上阵的机关大考", 36.0f, 24, 4},
     },
     {
-        {"滚酪坡道", "沿原木坡道登高，躲开来回滚的芝士轮", 34.0f, 20, 3},
-        {"弹跳奶酪", "踩弹跳奶酪垫腾空而起，弹上高台摘星", 32.0f, 20, 3},
-        {"蒸汽窄梁", "看准喷气间歇穿过蒸汽阵，踏上高空窄梁", 34.0f, 22, 3},
-        {"工坊大逃亡", "滚酪、弹跳、蒸汽同台的工坊大逃亡", 38.0f, 24, 4},
+        {"滚酪坡道", "沿原木坡道登高，躲开来回滚的芝士轮", 33.0f, 22, 3},
+        {"弹跳奶酪", "踩弹跳奶酪垫腾空而起，弹上高台摘星", 31.0f, 22, 3},
+        {"蒸汽窄梁", "看准喷气间歇穿过蒸汽阵，踏上高空窄梁", 33.0f, 24, 4},
+        {"工坊大逃亡", "滚酪、弹跳、蒸汽同台的工坊大逃亡", 37.0f, 26, 4},
     },
     {
-        {"暮光初跃", "在蜜桃色夕阳下练高空浮岛连跳", 34.0f, 22, 3},
-        {"星环航线", "串成航路的金色星环，空中穿环续航冲刺", 36.0f, 22, 4},
-        {"炉火高塔", "步步登高的暮光阶梯，弹跳与坡道直上云霄", 40.0f, 22, 4},
-        {"巅峰奶酪王", "全要素终章大考，登上高塔冲过终极金门", 46.0f, 26, 5},
+        {"暮光初跃", "在蜜桃色夕阳下练高空浮岛连跳", 33.0f, 24, 3},
+        {"星环航线", "串成航路的金色星环，空中穿环续航冲刺", 35.0f, 24, 4},
+        {"炉火高塔", "步步登高的暮光阶梯，弹跳与坡道直上云霄", 39.0f, 24, 4},
+        {"巅峰奶酪王", "前四章全要素终章大考，登上高塔冲过终极金门", 45.0f, 28, 5},
+    },
+    {
+        {"冰原初滑", "冰面低摩擦初体验，借加速带冲过冰蓝海峡", 36.0f, 26, 5},
+        {"碎冰桥阵", "踏上裂砖后 0.8 秒即崩塌，连续跃动不可停步", 38.0f, 28, 6},
+        {"冰面扫杆", "打滑冰面上闪避高速扫杆，用护盾提高容错", 40.0f, 28, 6},
+        {"极光狂飙", "加速飞跃峡谷接碎冰连跳，冰海峡终考", 44.0f, 30, 7},
+    },
+    {
+        {"熔岩滚酪", "火山高台滚酪连阵，拾取护盾硬抗容错", 40.0f, 28, 6},
+        {"蒸汽裂谷", "蒸汽喷口与崩塌砖阵交织，节奏就是生命", 42.0f, 28, 6},
+        {"炽焰坡道", "火山坡道登高 + 加速飞跃 + 滑翔翼远渡", 44.0f, 30, 7},
+        {"火山大喷发", "滚酪蒸汽崩塌桥与加速摆锤熔岩大考", 48.0f, 30, 8},
+    },
+    {
+        {"霓虹推进", "连环霓虹加速带高速推进，S 刹车精准控速", 36.0f, 28, 6},
+        {"星环极速", "加速腾空串穿星环航路，续航冲刺不掉线", 38.0f, 28, 7},
+        {"光梭窄桥", "窄光桥配高速滑块与摆锤，毫厘操控", 40.0f, 28, 8},
+        {"超新星冲刺", "加速、星环、碎桥与窄道超新星综合试炼", 44.0f, 30, 8},
+    },
+    {
+        {"王座引桥", "全机制混编前哨：冰面、碎砖、护盾与滑翔", 44.0f, 30, 8},
+        {"碎星天梯", "崩塌砖与登高台阶交错，滑翔远渡大裂谷", 48.0f, 32, 9},
+        {"万象机关阵", "冰扫杆、滚酪蒸汽、加速飞跃与滑翔接力", 52.0f, 34, 9},
+        {"奶酪王座终试", "8 章 32 关终极毕业考：登顶夺取奶酪王冠", 58.0f, 36, 10},
     },
 };
 
 const char* CampaignSubCode(int w, int s) {
-    static char buf[16][16];
-    int slot = ((w * 4 + s) % 16 + 16) % 16;
+    static char buf[CAMPAIGN_TOTAL_SUBS][16];
+    int slot = ((w * 4 + s) % CAMPAIGN_TOTAL_SUBS + CAMPAIGN_TOTAL_SUBS) % CAMPAIGN_TOTAL_SUBS;
     char tmp[16];
-    std::snprintf(tmp, sizeof(tmp), "%d-%d", (w % 4 + 4) % 4 + 1, (s % 4 + 4) % 4 + 1);
+    std::snprintf(tmp, sizeof(tmp), "%d-%d", (w % CAMPAIGN_WORLD_COUNT + CAMPAIGN_WORLD_COUNT) % CAMPAIGN_WORLD_COUNT + 1, (s % 4 + 4) % 4 + 1);
     size_t len = std::strlen(tmp);
     if (len > sizeof(buf[slot]) - 1) len = sizeof(buf[slot]) - 1;
     std::memcpy(buf[slot], tmp, len);
@@ -614,8 +731,8 @@ const char* CampaignSubCode(int w, int s) {
 }
 
 void Level::BuildCampaignTrack(int world, int sub, std::map<int, MeshBuilder>& builders) {
-    world = std::max(0, std::min(3, world));
-    sub = std::max(0, std::min(3, sub));
+    world = std::max(0, std::min(CAMPAIGN_WORLD_COUNT - 1, world));
+    sub = std::max(0, std::min(CAMPAIGN_SUBS_PER_WORLD - 1, sub));
     campaignWorld = world;
     campaignSub = sub;
 
@@ -641,11 +758,11 @@ void Level::BuildCampaignTrack(int world, int sub, std::map<int, MeshBuilder>& b
         }
     };
 
-    auto Plat = [&](float px, float zNear, float w, float d, float top, int stripe, float thick) {
-        Platform p; p.x = px; p.z = zNear - d * 0.5f; p.w = w; p.d = d; p.top = top; p.thick = thick; p.stripe = stripe; p.isDeck = false;
+    auto Plat = [&](float px, float zNear, float w, float d, float top, int stripe, float thick, int surfType = 0) {
+        Platform p; p.x = px; p.z = zNear - d * 0.5f; p.w = w; p.d = d; p.top = top; p.thick = thick; p.stripe = stripe; p.isDeck = false; p.surfType = surfType;
         platforms.push_back(p);
         AddPlatformStatic(B(p.z, M_PLANK), B(p.z, M_DARKWOOD), B(p.z, M_PAINT), B(p.z, M_PAINT_RED), p);
-        if (thick >= 1.2f) {
+        if (thick >= 1.2f && surfType != 2) {
             int nb = std::max(2, (int)(d / 7.0f));
             for (int bi = 0; bi < nb; ++bi) {
                 float bz = zNear - 2.2f - (d - 4.4f) * (nb > 1 ? (float)bi / (nb - 1) : 0.5f);
@@ -656,6 +773,10 @@ void Level::BuildCampaignTrack(int world, int sub, std::map<int, MeshBuilder>& b
         curTop = top; curX = px; frontZ = zNear - d;
         return zNear - d;
     };
+
+    auto Boost = [&](float x, float y, float z, float strength = 17.5f) { SpawnBoostPad(*this, x, y, z, strength); };
+    auto ShieldAt = [&](float x, float y, float z) { SpawnShieldPickup(*this, x, y, z); };
+    auto GliderAt = [&](float x, float y, float z) { SpawnGliderPickup(*this, x, y, z); };
 
     auto Bol = [&](float x, float y, float z) {
         AddBollardGeometry(B(z, M_DARKWOOD), B(z, M_SMOOTH), B(z, M_GOLD), x, y, z);
@@ -755,7 +876,8 @@ void Level::BuildCampaignTrack(int world, int sub, std::map<int, MeshBuilder>& b
         float zNear = frontZ - gapBefore;
         float top = curTop + rise;
         float cx = newX;
-        Plat(cx, zNear, w, d, top, seed % 3, 1.8f);
+        int deckSurf = (pat == 14) ? 1 : 0; // pat 14 = dedicated low-friction ice deck
+        Plat(cx, zNear, w, d, top, (deckSurf == 1) ? 1 : (seed % 3), 1.8f, deckSurf);
         float zc = zNear - d * 0.5f;
         if (pat != 6 && pat != 7 && pat != 8) {
             CrateStack(cx - (w * 0.5f - 1.5f), top, zNear - 2.0f, 0.05f);
@@ -854,6 +976,93 @@ void Level::BuildCampaignTrack(int world, int sub, std::map<int, MeshBuilder>& b
                 StarLineZ(cx, top, zNear - 3.0f, zNear - 6.0f, 3);
                 StarAt(cx - 4.0f, top, zc - 3.5f); StarAt(cx + 4.0f, top, zc + 3.5f); StarAt(cx, top, zc - 9.0f);
                 break;
+            case 13: // Boost pad sprint deck + shield pickup option on side lane
+                Boost(cx, top, zc + 5.5f);
+                Boost(cx, top, zc - 5.0f);
+                ShieldAt(cx - 7.6f, top, zc);
+                StarLineZ(cx, top, zNear - 2.0f, zNear - d + 2.0f, 9);
+                break;
+            case 14: { // Low-friction ice deck + neon boosts + spinner (ice physics from surfType=1)
+                Boost(cx, top, zc + 6.6f, 18.0f);
+                Spin(cx, top, zc - 0.6f, 7.6f, (seed % 2 == 0) ? 2.05f : -2.05f, 0.5f);
+                Boost(cx - 4.2f, top, zc - 5.6f, 18.0f);
+                ShieldAt(cx + 7.2f, top, zc - 4.5f);
+                StarLineZ(cx, top, zNear - 2.5f, zNear - d + 2.5f, 8);
+                break;
+            }
+            case 15: { // Boost launch into aerial star ring arc
+                Boost(cx, top, zNear - 3.6f, 19.0f);
+                for (int r = 0; r < 3; ++r) {
+                    RingAt(cx, top + 2.5f + r * 0.7f, zc - 3.5f - r * 3.6f);
+                }
+                for (int k = 0; k < 6; ++k) StarAt(cx, top + 1.8f + std::sin(k * 0.5f) * 1.4f, zc + 6.0f - k * 2.8f);
+                ShieldAt(cx + 7.4f, top, zc - 3.0f);
+                break;
+            }
+            case 16: { // Fast pendulum + bollard weave corridor
+                Pend(cx - 2.2f, top, zc + 5.5f, 3.4f, 0.92f, 2.15f, 0.0f);
+                Pend(cx + 2.4f, top, zc + 0.5f, 3.4f, 0.92f, 2.15f, 1.7f);
+                Pend(cx - 2.0f, top, zc - 5.2f, 3.4f, 0.92f, 2.15f, 3.4f);
+                Bol(cx - 6.8f, top, zc - 2.4f); Bol(cx + 6.8f, top, zc + 3.2f);
+                StarLineZ(cx, top, zc + 8.0f, zc - 8.0f, 7);
+                break;
+            }
+            case 17: { // Roller + slider + steam gauntlet with side escape boost
+                Roll(cx, top, zc + 4.5f, 1.0f, 5.8f, 1.65f, 0.3f);
+                Slide(cx, top, zc - 2.0f, 1.45f, 3.4f, 2.0f, 0.8f);
+                Steam(cx - 3.6f, top, zc - 6.8f, 0.4f);
+                Steam(cx + 3.6f, top, zc - 6.8f, 2.0f);
+                Boost(cx - 6.5f, top, zc + 5.0f, 17.0f);
+                StarAt(cx - 6.5f, top + 1.0f, zc); StarAt(cx + 3.4f, top + 1.0f, zc); StarAt(cx - 1.4f, top + 1.0f, zc - 8.6f);
+                break;
+            }
+            case 18: { // Glider launch apron on wide deck -> aerial rings & stars ahead
+                GliderAt(cx, top, zNear - 3.2f);
+                Boost(cx, top, zNear - 7.4f, 18.5f);
+                RingAt(cx, top + 3.1f, zc - 1.0f);
+                RingAt(cx, top + 4.0f, zc - 5.2f);
+                StarLineZ(cx, top, zc + 4.0f, zc - 9.0f, 7);
+                break;
+            }
+        }
+    };
+
+    // Chain of crumbling cracked platforms: each shakes 0.80s after touch then falls for 3.2s before rebuilding.
+    // Edge-to-edge gaps are short (~2.2m) so a continuous rolling/jumping flow clears them cleanly, but camping is fatal!
+    auto CrumbleChain = [&](int count, float gapFirst, float gapNext, float w, float d, float risePer) {
+        float prevX = curX, prevTop = curTop, prevZ = frontZ;
+        for (int i = 0; i < count; ++i) {
+            float g = (i == 0) ? gapFirst : gapNext;
+            float zNear = frontZ - g;
+            float top = curTop + risePer;
+            float nx = Clampf(prevX * 0.5f + std::sin((float)(i + count) * 1.7f) * 1.1f, -1.6f, 1.6f);
+            Plat(nx, zNear, w, d, top, 2, 0.88f, 2); // surfType = 2 (crumble)
+            StarArc(prevX, prevTop, prevZ, nx, top, zNear, 3);
+            StarLineZ(nx, top, zNear - 1.6f, zNear - d + 1.6f, 2);
+            prevX = nx; prevTop = top; prevZ = zNear - d;
+        }
+    };
+
+    // Glider-assisted sky crossing: launch apron with glider pickup + boost pad, then wide aerial islands.
+    // All gaps stay <= 5.8m edge-to-edge so full-charge jump + air Shift dash can also cross without the glider!
+    auto GlideSpan = [&](int count, float gapFirst, float gapNext, float w, float d, float risePer) {
+        // Launch apron
+        float zApr = frontZ - gapFirst;
+        float topApr = curTop + 0.6f;
+        Plat(curX, zApr, 17.0f, 11.0f, topApr, 0, 1.5f, 0);
+        GliderAt(curX - 2.2f, topApr, zApr - 3.2f);
+        Boost(curX, topApr, zApr - 7.2f, 18.5f);
+        StarLineZ(curX, topApr, zApr - 2.0f, zApr - 8.5f, 4);
+        float prevX = curX, prevTop = topApr, prevZ = zApr - 11.0f;
+        for (int i = 0; i < count; ++i) {
+            float zNear = frontZ - gapNext;
+            float top = curTop + risePer;
+            float nx = Clampf(prevX * 0.4f + std::sin((float)(i + 2) * 1.9f) * 2.2f, -2.6f, 2.6f);
+            Plat(nx, zNear, w, d, top, (i % 2 == 0) ? 0 : 1, 0.88f, 0);
+            StarArc(prevX, prevTop, prevZ, nx, top, zNear, 4);
+            RingAt((prevX + nx) * 0.5f, (prevTop + top) * 0.5f + 2.4f, (prevZ + zNear) * 0.5f);
+            StarLineZ(nx, top, zNear - 2.2f, zNear - d + 2.2f, 3);
+            prevX = nx; prevTop = top; prevZ = zNear - d;
         }
     };
 
@@ -936,10 +1145,10 @@ void Level::BuildCampaignTrack(int world, int sub, std::map<int, MeshBuilder>& b
         Ramp r; r.x = curX; r.z0 = z0; r.z1 = z1; r.w = rw; r.y0 = y0; r.y1 = y1;
         ramps.push_back(r);
         float zc = (z0 + z1) * 0.5f;
-        B(zc, M_PLANK).AddRampSolid(curX - rw * 0.5f, curX + rw * 0.5f, z0, z1, y0 - 1.2f, y0, y1, MatrixIdentity(), CColor(232, 210, 186), Pal::DarkWood, 1.0f / 7.0f, 1.0f / (8.0f * 0.72f));
+        B(zc, M_PLANK).AddRampSolid(curX - rw * 0.5f, curX + rw * 0.5f, z0, z1, y0 - 1.2f, y0, y1, MatrixIdentity(), CColor(232, 210, 186), Pal::DarkWood, 1.0f / 7.0f, 1.0f / (8.0f * 0.72f), y1 - 1.2f);
         for (float side : {-1.0f, 1.0f}) {
             float sx = curX + side * (rw * 0.5f - 0.62f), hw = 0.52f;
-            B(zc, M_PAINT).AddRampSolid(sx - hw, sx + hw, z0, z1, y0 - 0.02f, y0 + 0.012f, y1 + 0.012f, MatrixIdentity(), Pal::YellowPaint, Pal::YellowPaint, 0.2f, 0.4f);
+            B(zc, M_PAINT).AddRampSolid(sx - hw, sx + hw, z0, z1, y0 - 0.04f, y0 + 0.012f, y1 + 0.012f, MatrixIdentity(), Pal::YellowPaint, Pal::YellowPaint, 0.2f, 0.4f, y1 - 0.04f);
         }
         for (float side : {-1.0f, 1.0f}) {
             float sx = curX + side * (rw * 0.5f + 0.08f);
@@ -1205,6 +1414,251 @@ void Level::BuildCampaignTrack(int world, int sub, std::map<int, MeshBuilder>& b
             DeckSeg(26, 4.2f, 0.0f, 5, 20.0f, 0.0f, 5);
             FinishPlaza(4.5f);
             break;
+        // ==================== 第 5 章 极光冰海峡（冰面 + 加速带 + 崩塌平台） ====================
+        case 16: // 5-1 冰原初滑
+            DeckSeg(22, 3.5f, 0.0f, 13, 20.0f, 0.0f, 1);
+            DeckSeg(26, 4.0f, 0.0f, 14, 20.0f, 0.0f, 2);
+            CpPad(4.0f, 0.0f, 0.0f);
+            IslesSeg(3, 4.4f, 4.8f, 10.0f, 10.0f, 0.15f, 1.8f, false, 11);
+            DeckSeg(26, 4.0f, 0.0f, 14, 20.0f, 0.0f, 3);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 4.0f, 0.0f, 13, 20.0f, 0.2f, 4);
+            CpPad(4.0f, 0.0f, 0.0f);
+            IslesSeg(2, 4.6f, 4.8f, 9.5f, 9.8f, 0.2f, 1.5f, true, 12);
+            FinishPlaza(4.5f);
+            break;
+        case 17: // 5-2 碎冰桥阵
+            DeckSeg(20, 3.5f, 0.0f, 0, 20.0f, 0.0f, 5);
+            CrumbleChain(4, 3.4f, 2.2f, 8.8f, 5.6f, 0.10f);
+            DeckSeg(18, 3.6f, 0.0f, 13, 20.0f, 0.2f, 6);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 4.0f, 0.0f, 14, 20.0f, 0.0f, 7);
+            CrumbleChain(5, 3.2f, 2.3f, 8.4f, 5.4f, 0.08f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            IslesSeg(3, 4.3f, 4.7f, 9.5f, 9.8f, 0.2f, 1.6f, true, 13);
+            CpPad(4.0f, 0.0f, 0.0f);
+            CrumbleChain(4, 3.2f, 2.2f, 8.6f, 5.4f, 0.06f);
+            DeckSeg(20, 3.5f, 0.0f, 0, 20.0f, 0.0f, 8);
+            FinishPlaza(4.5f);
+            break;
+        case 18: // 5-3 冰面扫杆
+            DeckSeg(24, 3.5f, 0.0f, 14, 20.0f, 0.0f, 9);
+            DeckSeg(26, 4.0f, 0.0f, 7, 20.0f, 0.0f, 10);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.2f, 0.0f, 14, 20.0f, 0.0f, 11);
+            NarrowSeg(4.2f, 13.0f, 3.8f, 0.0f, 0.15f, 1);
+            CpPad(4.0f, 0.0f, 0.0f);
+            GlideSpan(2, 3.8f, 5.0f, 10.0f, 10.0f, 0.2f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.2f, 0.0f, 17, 20.0f, 0.0f, 12);
+            FinishPlaza(4.5f);
+            break;
+        case 19: // 5-4 极光狂飙
+            DeckSeg(24, 3.5f, 0.0f, 15, 20.0f, 0.0f, 13);
+            DeckSeg(26, 4.0f, 0.0f, 14, 20.0f, 0.1f, 14);
+            CpPad(4.0f, 0.0f, 0.0f);
+            CrumbleChain(4, 3.4f, 2.2f, 8.4f, 5.4f, 0.1f);
+            DeckSeg(24, 3.8f, 0.0f, 13, 20.0f, 0.3f, 15);
+            CpPad(4.0f, 0.0f, 0.0f);
+            GlideSpan(3, 3.8f, 5.2f, 9.8f, 9.8f, 0.25f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.2f, 0.0f, 18, 20.0f, 0.0f, 16);
+            IslesSeg(2, 4.4f, 4.8f, 9.5f, 9.8f, 0.2f, 1.6f, true, 17);
+            FinishPlaza(4.8f);
+            break;
+        // ==================== 第 6 章 熔心芝士火山（滚酪 + 蒸汽 + 崩塌桥） ====================
+        case 20: // 6-1 熔岩滚酪
+            DeckSeg(26, 3.5f, 0.0f, 9, 20.0f, 0.3f, 20);
+            DeckSeg(24, 4.0f, 0.0f, 13, 20.0f, 0.2f, 21);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 12, 20.0f, 0.1f, 22);
+            DeckSeg(26, 4.2f, 0.0f, 17, 20.0f, 0.0f, 23);
+            CpPad(4.0f, 0.0f, 0.0f);
+            IslesSeg(3, 4.3f, 4.8f, 9.6f, 9.8f, 0.2f, 1.8f, false, 24);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 9, 20.0f, 0.3f, 25);
+            FinishPlaza(4.5f);
+            break;
+        case 21: // 6-2 蒸汽裂谷
+            DeckSeg(24, 3.5f, 0.0f, 10, 20.0f, 0.2f, 26);
+            CrumbleChain(4, 3.4f, 2.2f, 8.6f, 5.4f, 0.1f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.2f, 0.0f, 10, 20.0f, 0.1f, 27);
+            IslesSeg(3, 4.2f, 4.6f, 9.5f, 9.5f, 0.2f, 1.5f, false, 28);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 17, 20.0f, 0.1f, 29);
+            CrumbleChain(4, 3.2f, 2.2f, 8.4f, 5.4f, 0.08f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 10, 20.0f, 0.2f, 30);
+            FinishPlaza(4.5f);
+            break;
+        case 22: // 6-3 炽焰坡道
+            RampSeg(10.0f, 10.0f, 2.0f);
+            DeckSeg(26, 4.0f, 0.0f, 9, 20.0f, 0.2f, 31);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 4.0f, 0.0f, 18, 20.0f, 0.1f, 32);
+            GlideSpan(3, 4.0f, 5.2f, 10.0f, 10.0f, 0.3f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            RampSeg(9.0f, 10.0f, 1.9f);
+            DeckSeg(24, 3.8f, 0.0f, 15, 20.0f, 0.1f, 33);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 12, 20.0f, 0.2f, 34);
+            FinishPlaza(4.5f);
+            break;
+        case 23: // 6-4 火山大喷发
+            DeckSeg(26, 3.5f, 0.0f, 12, 20.0f, 0.2f, 35);
+            DeckSeg(24, 4.0f, 0.0f, 16, 20.0f, 0.1f, 36);
+            CpPad(4.0f, 0.0f, 0.0f);
+            CrumbleChain(5, 3.2f, 2.2f, 8.4f, 5.2f, 0.1f);
+            DeckSeg(24, 3.6f, 0.0f, 13, 20.0f, 0.2f, 37);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.2f, 0.0f, 17, 20.0f, 0.1f, 38);
+            IslesSeg(3, 4.4f, 4.8f, 9.2f, 9.6f, 0.2f, 1.8f, true, 39);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 16, 20.0f, 0.0f, 40);
+            FinishPlaza(4.6f);
+            break;
+        // ==================== 第 7 章 霓虹加速星港（加速光带 + 星环极速） ====================
+        case 24: // 7-1 霓虹推进
+            DeckSeg(24, 3.5f, 0.0f, 13, 20.0f, 0.0f, 41);
+            DeckSeg(26, 3.8f, 0.0f, 13, 20.0f, 0.1f, 42);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 4.0f, 0.0f, 15, 20.0f, 0.1f, 43);
+            NarrowSeg(4.4f, 13.0f, 4.0f, 0.0f, 0.1f, 1);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 3.8f, 0.0f, 14, 20.0f, 0.0f, 44);
+            DeckSeg(26, 4.0f, 0.0f, 7, 20.0f, 0.0f, 45);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 4.0f, 0.0f, 13, 20.0f, 0.0f, 46);
+            FinishPlaza(4.5f);
+            break;
+        case 25: // 7-2 星环极速
+            DeckSeg(24, 3.5f, 0.0f, 15, 20.0f, 0.0f, 47);
+            RingRouteSeg(2, 8.0f, 8.5f, 48);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 4.0f, 0.0f, 18, 20.0f, 0.0f, 49);
+            IslesSeg(3, 4.4f, 4.8f, 9.6f, 9.8f, 0.25f, 1.8f, true, 50);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 4.0f, 0.0f, 15, 20.0f, 0.1f, 51);
+            RingRouteSeg(2, 7.5f, 8.0f, 52);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 13, 20.0f, 0.0f, 53);
+            FinishPlaza(4.5f);
+            break;
+        case 26: // 7-3 光梭窄桥
+            NarrowSeg(4.4f, 12.0f, 3.5f, 0.0f, 0.1f, 1);
+            DeckSeg(24, 3.6f, 0.0f, 8, 20.0f, 0.0f, 54);
+            CpPad(4.0f, 0.0f, 0.0f);
+            TwinSeg(12.0f, 4.0f, 0.2f);
+            DeckSeg(26, 4.0f, 0.0f, 16, 20.0f, 0.0f, 55);
+            CpPad(4.0f, 0.0f, 0.0f);
+            NarrowSeg(3.6f, 13.5f, 4.2f, 0.0f, 0.2f, 1);
+            DeckSeg(24, 3.8f, 0.0f, 13, 20.0f, 0.0f, 56);
+            CpPad(4.0f, 0.0f, 0.0f);
+            TwinSeg(12.0f, 4.0f, 0.2f);
+            DeckSeg(24, 4.0f, 0.0f, 17, 20.0f, 0.0f, 57);
+            FinishPlaza(4.5f);
+            break;
+        case 27: // 7-4 超新星冲刺
+            DeckSeg(24, 3.5f, 0.0f, 15, 20.0f, 0.0f, 58);
+            DeckSeg(24, 4.0f, 0.0f, 14, 20.0f, 0.0f, 59);
+            CpPad(4.0f, 0.0f, 0.0f);
+            CrumbleChain(4, 3.2f, 2.2f, 8.4f, 5.4f, 0.1f);
+            RingRouteSeg(2, 7.5f, 8.0f, 60);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.2f, 0.0f, 7, 20.0f, 0.1f, 61);
+            NarrowSeg(3.8f, 13.0f, 3.8f, 0.0f, 0.1f, 1);
+            CpPad(4.0f, 0.0f, 0.0f);
+            GlideSpan(3, 3.8f, 5.2f, 9.6f, 9.6f, 0.2f);
+            DeckSeg(24, 3.6f, 0.0f, 15, 20.0f, 0.0f, 62);
+            FinishPlaza(4.5f);
+            break;
+        // ==================== 第 8 章 奶酪王座碎星殿（全机制终极混编） ====================
+        case 28: // 8-1 王座引桥
+            DeckSeg(24, 3.5f, 0.0f, 14, 20.0f, 0.0f, 63);
+            CrumbleChain(3, 3.4f, 2.2f, 8.8f, 5.6f, 0.1f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 3.8f, 0.0f, 18, 20.0f, 0.0f, 64);
+            GlideSpan(2, 4.0f, 5.2f, 10.0f, 10.0f, 0.2f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 16, 20.0f, 0.1f, 65);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 17, 20.0f, 0.1f, 66);
+            FinishPlaza(4.5f);
+            break;
+        case 29: // 8-2 碎星天梯
+            BounceClimb(2.2f, 67);
+            CrumbleChain(4, 3.4f, 2.2f, 8.4f, 5.4f, 0.25f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 3.6f, 0.0f, 13, 20.0f, 0.2f, 68);
+            BounceClimb(2.2f, 69);
+            IslesSeg(3, 4.4f, 4.9f, 9.0f, 9.6f, 0.25f, 1.8f, true, 70);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(24, 3.8f, 0.0f, 18, 20.0f, 0.2f, 71);
+            GlideSpan(3, 4.0f, 5.3f, 9.6f, 9.8f, 0.3f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            FinishPlaza(4.5f);
+            break;
+        case 30: // 8-3 万象机关阵
+            DeckSeg(26, 3.5f, 0.0f, 17, 20.0f, 0.1f, 72);
+            DeckSeg(26, 4.0f, 0.0f, 14, 20.0f, 0.1f, 73);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.2f, 0.0f, 16, 20.0f, 0.0f, 74);
+            GlideSpan(2, 3.8f, 5.2f, 10.0f, 10.0f, 0.2f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 12, 20.0f, 0.2f, 75);
+            CrumbleChain(4, 3.2f, 2.2f, 8.4f, 5.4f, 0.1f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.0f, 0.0f, 18, 20.0f, 0.1f, 76);
+            IslesSeg(2, 4.4f, 4.8f, 9.4f, 9.8f, 0.2f, 1.6f, true, 77);
+            FinishPlaza(4.8f);
+            break;
+        case 31: // 8-4 奶酪王座终试
+            DeckSeg(26, 3.5f, 0.0f, 15, 20.0f, 0.0f, 78);
+            DeckSeg(26, 4.2f, 0.0f, 16, 20.0f, 0.1f, 79);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.2f, 0.0f, 14, 20.0f, 0.0f, 80);
+            CrumbleChain(5, 3.2f, 2.2f, 8.4f, 5.2f, 0.12f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            DeckSeg(26, 4.2f, 0.0f, 12, 20.0f, 0.2f, 81);
+            GlideSpan(3, 3.8f, 5.3f, 9.6f, 9.8f, 0.3f);
+            CpPad(4.0f, 0.0f, 0.0f);
+            RingRouteSeg(2, 7.5f, 8.0f, 82);
+            DeckSeg(26, 4.2f, 0.0f, 17, 20.0f, 0.1f, 83);
+            BounceClimb(2.4f, 84);
+            DeckSeg(26, 4.0f, 0.0f, 5, 20.0f, 0.0f, 85);
+            FinishPlaza(5.0f);
+            break;
+    }
+
+    // Difficulty tuning pass: faster moving hazards & extra rolling cheeses on wide non-checkpoint decks.
+    // Chapter 1 sub 1 gets +11.5% speed up to Chapter 8 sub 4 capped at +82%; higher star goals & tighter gold times above.
+    float speedMul = std::min(1.82f, 1.08f + 0.075f * (float)world + 0.035f * (float)sub);
+    for (auto& o : obstacles) {
+        if (o.type == OB_PENDULUM || o.type == OB_SPINNER || o.type == OB_SLIDER || o.type == OB_ROLL_CHEESE) {
+            o.speed *= speedMul;
+        }
+    }
+    // Add fair, side-passable rolling cheeses on wide ordinary decks (never on ice/crumble, checkpoints or right at corners)
+    std::vector<Platform> deckCopy = platforms;
+    for (auto& p : deckCopy) {
+        if (p.isDeck || p.surfType != 0 || p.d < 23.5f || p.w < 19.0f) continue;
+        // Skip platforms near finish gate and near starting area (no ambush within 12m of spawn)
+        if (p.z + p.d * 0.5f < finishZ + 28.0f) continue;
+        if (p.z + p.d * 0.5f > startPos.z - 12.0f) continue;
+        // Skip if already has >= 1 roller or slider nearby to keep fair spacing
+        int crowded = 0;
+        for (auto& o : obstacles) {
+            if (!o.isStatic && (o.type == OB_ROLL_CHEESE || o.type == OB_SLIDER || o.type == OB_SPINNER) &&
+                std::abs(o.z - p.z) < p.d * 0.5f && std::abs(o.x - p.x) < p.w * 0.5f) crowded++;
+        }
+        if (crowded > 0) continue;
+        Obstacle rc; rc.type = OB_ROLL_CHEESE; rc.isStatic = false;
+        rc.radius = 0.86f; rc.amp = std::min(4.2f, p.w * 0.21f); rc.speed = 1.45f; rc.phase = 0.7f;
+        rc.x = p.x; rc.y = p.top; rc.z = p.z - 1.5f;
+        rc.curPos = {rc.x + std::sin(rc.phase) * rc.amp, rc.y + rc.radius, rc.z}; rc.prevPos = rc.curPos;
+        rc.speed *= speedMul;
+        obstacles.push_back(rc);
     }
 
     // Original vista: floating Swiss-cheese archipelago far beside/below track (zero overhead black beams!)
@@ -1213,7 +1667,7 @@ void Level::BuildCampaignTrack(int world, int sub, std::map<int, MeshBuilder>& b
 
 void Level::Build(int modeId, int campaignW, int campaignSub) {
     Unload();
-    campaignWorld = (campaignW >= 0) ? std::max(0, std::min(3, campaignW)) : -1;
+    campaignWorld = (campaignW >= 0) ? std::max(0, std::min(CAMPAIGN_WORLD_COUNT - 1, campaignW)) : -1;
     campaignSub = std::max(0, std::min(3, campaignSub));
     mode = (campaignW >= 0) ? 4 : modeId; // campaign uses mode>=1 pickup/perfect-land rules
     if (campaignWorld >= 0) {
@@ -1322,11 +1776,11 @@ void Level::Build(int modeId, int campaignW, int campaignSub) {
     Ramp ramp; ramp.x = 0; ramp.z0 = -68.0f; ramp.z1 = -78.0f; ramp.w = 9.6f; ramp.y0 = 0.0f; ramp.y1 = 1.85f;
     ramps.push_back(ramp);
     // Ramp body (plank surface with grain along Z)
-    B(-73.0f, M_PLANK).AddRampSolid(-4.8f, 4.8f, -68.0f, -78.0f, -1.2f, 0.0f, 1.85f, MatrixIdentity(), CColor(232, 210, 186), Pal::DarkWood, 1.0f / 7.0f, 1.0f / (8.0f * 0.72f));
+    B(-73.0f, M_PLANK).AddRampSolid(-4.8f, 4.8f, -68.0f, -78.0f, -1.2f, 0.0f, 1.85f, MatrixIdentity(), CColor(232, 210, 186), Pal::DarkWood, 1.0f / 7.0f, 1.0f / (8.0f * 0.72f), 1.85f - 1.2f);
     // Yellow side painted stripes flush on slope (f_16)
     for (float sx : {-4.18f, 4.18f}) {
         float halfW = 0.52f;
-        B(-73.0f, M_PAINT).AddRampSolid(sx - halfW, sx + halfW, -68.0f, -78.0f, -0.02f, 0.012f, 1.862f, MatrixIdentity(), Pal::YellowPaint, Pal::YellowPaint, 0.2f, 0.4f);
+        B(-73.0f, M_PAINT).AddRampSolid(sx - halfW, sx + halfW, -68.0f, -78.0f, -0.035f, 0.012f, 1.862f, MatrixIdentity(), Pal::YellowPaint, Pal::YellowPaint, 0.2f, 0.4f, 1.85f - 0.035f);
     }
     // Ramp side skirt fascia & rope fences following slope
     for (float sx : {-4.88f, 4.88f}) {
@@ -1456,7 +1910,7 @@ void Level::Build(int modeId, int campaignW, int campaignSub) {
             stars.push_back({{1.2f, gy - 0.3f, gz}, false, 0.0f});
         }
         // Aerial star rings after ramp & between platforms (for Remix & Kitchen limited rings; Mode 2 full ring route)
-        if (mode == 1 || mode == 3) {
+        if (mode != 2) {
             rings.push_back({{0.0f, 5.2f, -92.2f}, 1.45f, 0.0f, 0.0f});
             rings.push_back({{-0.4f, 6.4f, -108.0f}, 1.45f, 0.0f, 0.0f});
             rings.push_back({{0.0f, 7.2f, -135.5f}, 1.45f, 0.0f, 0.0f});
@@ -1578,6 +2032,61 @@ void Level::Build(int modeId, int campaignW, int campaignSub) {
             checkpoints.push_back({{6.5f, 7.6f + WHEEL_R, -129.0f}, 0.0f, -127.5f, 3.2f});
             checkpoints.push_back({{-6.5f, 7.4f + WHEEL_R, -163.0f}, 0.0f, -161.5f, 3.2f});
         }
+
+        // Mode 3 (厨房狂想 · 黄昏炉火) additions: twin starter boost pads + shield pickup for rolling-cheese runs
+        if (mode == 3) {
+            SpawnBoostPad(*this, -3.9f, 0.0f, -17.0f, 17.8f);
+            SpawnBoostPad(*this, 3.9f, 0.0f, -17.0f, 17.8f);
+            SpawnShieldPickup(*this, -4.5f, 0.0f, -24.0f);
+            SpawnShieldPickup(*this, 0.0f, 3.4f, -169.0f);
+        }
+
+        // Mode 4 (限时秒表狂飙): neon boost network, risk-vs-reward ice shortcut lanes & crumble sky-bridges, shields
+        if (campaignW < 0 && mode == 4) {
+            // Starter straight-line boost pads flanking bollards (away from z=-22.5 spinner and z=-30.2 hurdle)
+            SpawnBoostPad(*this, -4.6f, 0.0f, -14.8f, 18.5f);
+            SpawnBoostPad(*this, 4.6f, 0.0f, -14.8f, 18.5f);
+            SpawnShieldPickup(*this, 0.0f, 0.0f, -11.5f);
+            // Main route boosts on platforms (P1 top 1.85, P2 2.25, P4 3.0, P5 3.4, finish approach)
+            SpawnBoostPad(*this, 0.0f, 1.85f, -81.5f, 19.0f);
+            SpawnBoostPad(*this, 0.0f, 2.25f, -99.5f, 18.5f);
+            SpawnBoostPad(*this, 0.4f, 3.0f, -141.0f, 18.5f);
+            SpawnBoostPad(*this, 0.0f, 3.4f, -161.0f, 18.5f);
+            SpawnShieldPickup(*this, -0.7f, 2.65f, -118.5f);
+            // Left-side elevated ICE shortcut lane from ramp exit (x=-8.8, z -80..-106) -> lands back near P3 left side
+            {
+                Platform ip; ip.x = -8.8f; ip.z = -93.0f; ip.w = 3.8f; ip.d = 26.0f; ip.top = 1.65f; ip.thick = 0.8f; ip.stripe = 1; ip.surfType = 1;
+                platforms.push_back(ip);
+                AddPlatformStatic(B(ip.z, M_PLANK), B(ip.z, M_DARKWOOD), B(ip.z, M_PAINT), B(ip.z, M_PAINT_RED), ip);
+                SpawnBoostPad(*this, -8.8f, ip.top, -87.0f, 19.5f);
+                SpawnBoostPad(*this, -8.8f, ip.top, -98.0f, 19.5f);
+                for (int k = 0; k < 6; ++k) stars.push_back({{-8.8f, ip.top + 1.0f, -82.0f - k * 4.0f}, false, 0.0f});
+                rings.push_back({{-8.8f, ip.top + 2.3f, -107.5f}, 1.55f, 0.0f, 0.0f});
+            }
+            // Right-side crumble sky shortcut (x=+8.6, z -139..-171) bridging past narrow/twin bridge
+            for (int k = 0; k < 5; ++k) {
+                Platform cp; cp.x = 8.6f; cp.z = -141.0f - k * 7.0f; cp.w = 4.4f; cp.d = 5.0f; cp.top = 3.05f + k * 0.06f; cp.thick = 0.8f; cp.stripe = 2; cp.surfType = 2;
+                platforms.push_back(cp);
+                stars.push_back({{cp.x, cp.top + 1.0f, cp.z}, false, 0.0f});
+            }
+            rings.push_back({{0.0f, 6.2f, -80.0f}, 1.65f, 0.0f, 0.0f});
+            rings.push_back({{0.0f, 7.2f, -132.0f}, 1.65f, 0.0f, 0.0f});
+            rings.push_back({{0.0f, 7.4f, -196.0f}, 1.65f, 0.0f, 0.0f});
+        }
+
+        // Mode 5 (巨轮追逐大逃亡): escape boosts, free starter shield, shield caches and a P5 glider pickup for dramatic sky escapes
+        if (campaignW < 0 && mode == 5) {
+            SpawnBoostPad(*this, -4.2f, 0.0f, -15.8f, 19.0f);
+            SpawnBoostPad(*this, 4.2f, 0.0f, -15.8f, 19.0f);
+            SpawnShieldPickup(*this, 0.0f, 0.0f, -11.8f); // one shield right on start deck to learn the mechanic
+            SpawnBoostPad(*this, 0.0f, 1.85f, -81.2f, 19.0f);
+            SpawnBoostPad(*this, -0.7f, 2.65f, -112.0f, 18.5f);
+            SpawnShieldPickup(*this, 3.2f, 2.25f, -102.0f);
+            SpawnBoostPad(*this, 0.0f, 3.4f, -161.5f, 19.0f);
+            SpawnGliderPickup(*this, 0.0f, 3.4f, -170.5f); // glide over Steps straight toward finish in high style!
+            SpawnShieldPickup(*this, -1.8f, 3.8f, -180.2f);
+            SpawnBoostPad(*this, 1.8f, 4.2f, -191.4f, 18.5f);
+        }
     }
 
     // Checkpoints for Classic/Remix/Kitchen (mode 2 adds its own extra ones and uses core platform ones too)
@@ -1603,7 +2112,7 @@ void Level::Build(int modeId, int campaignW, int campaignSub) {
             const Platform* bestP = nullptr;
             float bestScore = 1e9f;
             for (auto& p : platforms) {
-                if (p.isDeck) continue;
+                if (p.isDeck || p.surfType == 2) continue;
                 float cz = Clampf(cp.wheelPos.z, p.z - p.d * 0.5f, p.z + p.d * 0.5f);
                 float cx = Clampf(cp.wheelPos.x, p.x - p.w * 0.5f, p.x + p.w * 0.5f);
                 float dz = std::abs(cp.wheelPos.z - cz);
@@ -1668,6 +2177,42 @@ void Level::Build(int modeId, int campaignW, int campaignSub) {
         std::sort(checkpoints.begin() + 1, checkpoints.end(), [](const Checkpoint& a, const Checkpoint& b) {
             return a.triggerZ > b.triggerZ;
         });
+    }
+
+    // Keep neon boost pads off checkpoint/start respawn rects so an idle player never gets auto-launched.
+    for (auto& o : obstacles) {
+        if (o.type != OB_BOOST_PAD) continue;
+        auto overlapsAt = [&](float tx, float px, float pz) {
+            return std::abs(tx - px) < (o.w * 0.5f + 2.3f) && std::abs(o.z - pz) < (o.d * 0.5f + 2.3f);
+        };
+        bool overlapsAny = overlapsAt(o.x, startPos.x, startPos.z);
+        for (const auto& cp : checkpoints) if (overlapsAt(o.x, cp.wheelPos.x, cp.wheelPos.z)) overlapsAny = true;
+        if (!overlapsAny) continue;
+        const Platform* host = nullptr;
+        for (const auto& p : platforms) {
+            if (p.surfType != 0) continue;
+            if (std::abs(p.top - o.y) < 0.25f &&
+                o.x >= p.x - p.w * 0.5f - 0.1f && o.x <= p.x + p.w * 0.5f + 0.1f &&
+                o.z >= p.z - p.d * 0.5f - 0.1f && o.z <= p.z + p.d * 0.5f + 0.1f) {
+                if (!host || p.w * p.d > host->w * host->d) host = &p;
+            }
+        }
+        if (!host) { o.x += 4.2f; o.curPos = {o.x, o.y, o.z}; o.prevPos = o.curPos; continue; }
+        float bestX = o.x, bestClear = -1e9f;
+        for (int k = 0; k < 17; ++k) {
+            float tx = (host->x - host->w * 0.5f + o.w * 0.5f + 0.6f) +
+                       (host->w - o.w - 1.2f) * (k / 16.0f);
+            float minClear = 1e9f;
+            auto clearTo = [&](float px, float pz) {
+                float dx = std::abs(tx - px) - (o.w * 0.5f + 2.3f);
+                float dz = std::abs(o.z - pz) - (o.d * 0.5f + 2.3f);
+                return std::max(dx, dz);
+            };
+            minClear = std::min(minClear, clearTo(startPos.x, startPos.z));
+            for (const auto& cp : checkpoints) minClear = std::min(minClear, clearTo(cp.wheelPos.x, cp.wheelPos.z));
+            if (minClear > bestClear) { bestClear = minClear; bestX = tx; }
+        }
+        o.x = bestX; o.curPos = {o.x, o.y, o.z}; o.prevPos = o.curPos;
     }
 
     // Build bulb glass spheres per Z chunk (drawn with emissive golden material, separate from M_GOLD brass)
@@ -1877,6 +2422,72 @@ void Level::Build(int modeId, int campaignW, int campaignSub) {
         steamPuffMesh = puffB.BuildOne();
     }
     BuildCheeseWheelMeshes(1.0f / WHEEL_R, rollCheeseParts);
+
+    // Dynamic mechanic meshes (built once per level Build)
+    {
+        // Crumble platform: [0] cracked terracotta plank top, [1] unit skirt (y -1..0), [2] red warning border frame
+        MeshBuilder cb0;
+        cb0.AddBox({1.0f, 0.12f, 1.0f}, Xf({0, -0.06f, 0}), CColor(238, 150, 108), GRAIN_X, 0.6f, 0.6f);
+        // Cracks baked across top (no z-fighting: raised 0.004m, dark charcoal-brown)
+        cb0.AddBox({0.62f, 0.008f, 0.026f}, Xf({-0.10f, 0.004f, -0.12f}, {0, 0.48f, 0}), CColor(96, 48, 34));
+        cb0.AddBox({0.52f, 0.008f, 0.024f}, Xf({0.16f, 0.004f, 0.14f}, {0, -0.62f, 0}), CColor(96, 48, 34));
+        cb0.AddBox({0.30f, 0.008f, 0.022f}, Xf({-0.22f, 0.004f, 0.24f}, {0, 1.05f, 0}), CColor(96, 48, 34));
+        crumbleDeckMeshes.clear();
+        crumbleDeckMeshes.push_back(cb0.BuildOne());
+
+        MeshBuilder cb1;
+        cb1.AddBox({0.99f, 1.0f, 0.99f}, Xf({0, -0.5f, 0}), CColor(206, 126, 88), GRAIN_Y);
+        crumbleDeckMeshes.push_back(cb1.BuildOne());
+
+        MeshBuilder cb2;
+        cb2.AddBox({0.96f, 0.006f, 0.065f}, Xf({0, 0.004f, -0.45f}), CColor(255, 76, 48));
+        cb2.AddBox({0.96f, 0.006f, 0.065f}, Xf({0, 0.004f, 0.45f}), CColor(255, 76, 48));
+        cb2.AddBox({0.065f, 0.006f, 0.85f}, Xf({-0.45f, 0.004f, 0}), CColor(255, 76, 48));
+        cb2.AddBox({0.065f, 0.006f, 0.85f}, Xf({0.45f, 0.004f, 0}), CColor(255, 76, 48));
+        crumbleDeckMeshes.push_back(cb2.BuildOne());
+    }
+    {
+        // Neon boost pad: [0] base chassis + side rails, [1] three bright chevron arrows pointing -Z (forward)
+        boostPadMeshes.clear();
+        MeshBuilder bb;
+        bb.AddBox({1.0f, 0.05f, 1.0f}, Xf({0, 0.015f, 0}), CColor(34, 44, 62));
+        bb.AddBox({0.065f, 0.075f, 0.98f}, Xf({-0.465f, 0.035f, 0}), CColor(72, 226, 255));
+        bb.AddBox({0.065f, 0.075f, 0.98f}, Xf({0.465f, 0.035f, 0}), CColor(72, 226, 255));
+        boostPadMeshes.push_back(bb.BuildOne());
+
+        MeshBuilder cb;
+        for (int k = 0; k < 3; ++k) {
+            float cz = 0.28f - k * 0.28f;
+            cb.AddBox({0.36f, 0.03f, 0.10f}, Xf({-0.14f, 0.056f, cz}, {0, -0.58f, 0}), CColor(135, 255, 242));
+            cb.AddBox({0.36f, 0.03f, 0.10f}, Xf({0.14f, 0.056f, cz}, {0, 0.58f, 0}), CColor(135, 255, 242));
+        }
+        boostPadMeshes.push_back(cb.BuildOne());
+    }
+    {
+        // Shield pickup: cyan-crystal hex crest with golden rim and cheese-star core
+        MeshBuilder sb;
+        sb.AddCylinderY(0.52f, 0.44f, 0.12f, 6, Xf({0, 0, 0}, {0, 0, PI_F * 0.5f}), CColor(255, 210, 80));
+        sb.AddCylinderY(0.44f, 0.38f, 0.16f, 6, Xf({0, 0, 0}, {0, 0, PI_F * 0.5f}), CColor(110, 226, 255));
+        sb.AddSphere({0.26f, 0.26f, 0.12f}, 16, 12, MatrixIdentity(), CColor(225, 252, 255));
+        sb.AddTorus(0.50f, 0.035f, 24, 8, Xf({0, 0, 0}, {PI_F * 0.5f, 0, 0}), CColor(255, 224, 110));
+        shieldPickupMeshes.clear();
+        shieldPickupMeshes.push_back(sb.BuildOne());
+    }
+    {
+        // Glider pickup: swept twin wings (red + cream) + wooden keel & spars
+        MeshBuilder gb;
+        gb.AddBox({1.18f, 0.055f, 0.46f}, Xf({-0.52f, 0.06f, 0}, {0, -0.28f, 0.14f}), CColor(232, 54, 48));
+        gb.AddBox({1.18f, 0.055f, 0.46f}, Xf({0.52f, 0.06f, 0}, {0, 0.28f, -0.14f}), CColor(232, 54, 48));
+        gb.AddBox({0.56f, 0.06f, 0.48f}, Xf({0, 0.04f, 0}), CColor(255, 248, 230));
+        gb.AddBox({2.12f, 0.03f, 0.08f}, Xf({0, 0.095f, -0.18f}), CColor(255, 214, 90));
+        gb.AddCapsule({0, -0.04f, 0.46f}, {0, 0.12f, -0.52f}, 0.028f, 0.024f, 10, MatrixIdentity(), CColor(140, 88, 46));
+        gb.AddCapsule({-0.72f, -0.14f, -0.05f}, {0.72f, -0.14f, -0.05f}, 0.022f, 0.022f, 10, MatrixIdentity(), CColor(140, 88, 46));
+        gliderPickupMeshes.clear();
+        gliderPickupMeshes.push_back(gb.BuildOne());
+    }
+
+    GenerateFixedBalloons();
+    ResetMechanics();
 }
 
 void Level::Unload() {
@@ -1902,6 +2513,12 @@ void Level::Unload() {
     FreeMeshList(spinnerMeshes);
     for (int i = 0; i < 2; ++i) FreeMeshList(sliderMeshes[i]);
     FreeMeshList(padMeshes);
+    FreeMeshList(crumbleDeckMeshes);
+    FreeMeshList(boostPadMeshes);
+    FreeMeshList(shieldPickupMeshes);
+    FreeMeshList(gliderPickupMeshes);
+    fixedBalloons.clear();
+    mechEvents.clear();
     for (int i = 0; i < 3; ++i) FreeMeshList(rollCheeseParts[i]);
     if (steamPuffMesh.vaoId != 0 || steamPuffMesh.vertices) UnloadMesh(steamPuffMesh);
     steamPuffMesh = Mesh{0};
@@ -2068,27 +2685,25 @@ void Level::DrawDynamicProps(MaterialLib& ml, Vector3 focusPos, float t, bool sh
         }
 
         balloonBatch.Clear(); basketBatch.Clear();
-        int seedB = (campaignWorld >= 0 ? campaignWorld * 7 + campaignSub * 13 : mode * 19 + 3);
-        Rng brng(3300 + seedB * 41);
-        float minZ = std::min(finishZ, -140.0f);
         DrawParams bEnvP = DrawParams::Smooth(CColor(255, 255, 255), 0.32f, 30.0f); bEnvP.wrap = 0.35f; bEnvP.bump = 0.0f;
         DrawParams bBasP = DrawParams::Smooth(CColor(255, 255, 255), 0.18f, 18.0f); bBasP.bump = 0.0f;
-        for (int i = 0; i < 20; ++i) {
-            float side = (i % 2 == 0) ? -1.0f : 1.0f;
-            Vector3 bp = {side * brng.Range(32.0f, 118.0f), brng.Range(7.0f, 38.0f), Lerpf(25.0f, minZ - 40.0f, (float)i / 19.0f) + brng.Range(-10.0f, 10.0f)};
-            bp.y += std::sin(t * 0.42f + i * 1.7f) * 1.35f;
-            bp.x += std::cos(t * 0.31f + i) * 0.8f;
-            if (!ml.SphereVisible(bp, 8.0f) || Vector3Distance(bp, cam.position) > 290.0f) continue;
-            float sc = brng.Range(0.85f, 1.35f);
-            float yaw = i * 1.3f + t * 0.08f;
-            Color tint = (i % 3 == 0) ? CColor(255, 220, 210) : ((i % 3 == 1) ? CColor(220, 245, 255) : CColor(255, 250, 225));
-            if (!balloonBatch.TryAdd(balloonEnvMesh, Xf({bp.x, bp.y + 3.6f * sc, bp.z}, {0, yaw, std::sin(t * 0.5f + i) * 0.04f}, {sc, sc, sc}), tint)) {
+        // Fixed balloons: precomputed once in GenerateFixedBalloons(), drawn strictly from static transforms.
+        // Zero RNG consumption per frame (so frustum culling can never shift neighbors' random stream) and zero t-drift.
+        for (const auto& fb : fixedBalloons) {
+            Vector3 bp = fb.pos;
+            float sc = fb.scale;
+            float yaw = fb.yaw;
+            Color tint = fb.tint;
+            if (!ml.SphereVisible(bp, 8.0f * sc) || Vector3Distance(bp, cam.position) > 310.0f) continue;
+            Matrix envXf = Xf({bp.x, bp.y + 3.6f * sc, bp.z}, {0, yaw, 0}, {sc, sc, sc});
+            if (!balloonBatch.TryAdd(balloonEnvMesh, envXf, tint)) {
                 balloonBatch.Flush(ml, M_SMOOTH, bEnvP);
-                balloonBatch.TryAdd(balloonEnvMesh, Xf({bp.x, bp.y + 3.6f * sc, bp.z}, {0, yaw}, {sc, sc, sc}), tint);
+                balloonBatch.TryAdd(balloonEnvMesh, envXf, tint);
             }
-            if (!basketBatch.TryAdd(balloonBasketMesh, Xf({bp.x, bp.y - 0.5f * sc, bp.z}, {0, yaw, 0}, {sc, sc, sc}))) {
+            Matrix basXf = Xf({bp.x, bp.y - 0.5f * sc, bp.z}, {0, yaw, 0}, {sc, sc, sc});
+            if (!basketBatch.TryAdd(balloonBasketMesh, basXf)) {
                 basketBatch.Flush(ml, M_DARKWOOD, bBasP);
-                basketBatch.TryAdd(balloonBasketMesh, Xf({bp.x, bp.y - 0.5f * sc, bp.z}, {0, yaw}, {sc, sc, sc}));
+                basketBatch.TryAdd(balloonBasketMesh, basXf);
             }
         }
         balloonBatch.Flush(ml, M_SMOOTH, bEnvP);
@@ -2099,6 +2714,35 @@ void Level::DrawDynamicProps(MaterialLib& ml, Vector3 focusPos, float t, bool sh
             Matrix tRoot = Xf({tp.x, tp.y, tp.z}, {0.0f, t * 0.7f, 0.22f});
             ml.DrawMeshShadow(trophyMeshes[1], tRoot);
             ml.DrawMeshShadow(trophyMeshes[2], tRoot);
+        }
+    }
+
+    // Crumble platforms (surfType == 2): solid -> shaking 0.80s -> fallen/hidden 3.2s -> pop rebuild
+    if (!crumbleDeckMeshes.empty()) {
+        for (auto& p : platforms) {
+            if (p.surfType != 2 || p.respawnTimer > 0.0f) continue;
+            if (!near({p.x, p.top, p.z}, 95.0f, std::max(p.w, p.d) * 0.55f)) continue;
+            float jx = 0.0f, jz = 0.0f;
+            float sinkY = 0.0f;
+            if (p.crumbleTimer >= 0.0f) {
+                // Subtle high-frequency warning vibration ONLY after stepped on (not idle animation) + slight settle
+                float u = Clampf(p.crumbleTimer / 0.80f, 0.0f, 1.0f);
+                jx = std::sin(t * 92.0f + p.z * 1.7f) * 0.045f * u;
+                jz = std::cos(t * 107.0f + p.x * 2.3f) * 0.035f * u;
+                sinkY = -0.04f * u;
+            }
+            float sc = (p.popScale > 0.05f) ? p.popScale : 1.0f;
+            Matrix baseXf = Xf({p.x + jx, p.top + sinkY, p.z}, {0, 0, 0}, {p.w * sc, sc, p.d * sc});
+            Matrix skirtXf = Xf({p.x + jx, p.top + sinkY, p.z}, {0, 0, 0}, {p.w * sc, p.thick * sc, p.d * sc});
+            if (shadowPass) {
+                ml.DrawMeshShadow(crumbleDeckMeshes[1], skirtXf);
+            } else {
+                ml.DrawMeshP(crumbleDeckMeshes[1], M_DARKWOOD, skirtXf, DrawParams::Tex(0.24f, 22.0f));
+                ml.DrawMeshP(crumbleDeckMeshes[0], M_PAINT, baseXf, DrawParams::Tex(0.22f, 28.0f));
+                DrawParams rp = DrawParams::Smooth(CColor(255, 255, 255), 0.4f, 20.0f);
+                rp.emissive = (p.crumbleTimer >= 0.0f) ? (0.8f + 0.8f * std::sin(t * 38.0f)) : 0.25f;
+                ml.DrawMeshP(crumbleDeckMeshes[2], M_PAINT, baseXf, rp);
+            }
         }
     }
 
@@ -2191,6 +2835,44 @@ void Level::DrawDynamicProps(MaterialLib& ml, Vector3 focusPos, float t, bool sh
                 }
                 break;
             }
+            case OB_BOOST_PAD: {
+                // Flat neon boost lane marker: no physical walls, just painted metal pad on ground
+                Matrix xf = Xf({o.x, o.y, o.z}, {0, 0, 0}, {o.w, 1.0f, o.d});
+                if (shadowPass) {
+                    ml.DrawMeshShadow(boostPadMeshes[0], xf);
+                } else {
+                    ml.DrawMeshP(boostPadMeshes[0], M_SMOOTH, xf, DrawParams::Smooth(CColor(255, 255, 255), 0.45f, 40.0f));
+                    DrawParams cp = DrawParams::Smooth(CColor(255, 255, 255), 0.25f, 60.0f);
+                    float pulse = 0.5f + 0.5f * std::sin(t * 7.0f + o.z * 0.35f);
+                    cp.emissive = (o.extra <= 0.0f) ? (1.15f + 0.75f * pulse) : 0.28f;
+                    ml.DrawMeshP(boostPadMeshes[1], M_SMOOTH, xf, cp);
+                }
+                break;
+            }
+            case OB_SHIELD_PICKUP: {
+                if (o.extra > 0.0f) break; // on respawn cooldown after being picked up
+                float bobY = std::sin(t * 2.4f + o.z * 0.6f) * 0.14f;
+                Matrix xf = Xf({o.x, o.y + 1.05f + bobY, o.z}, {0, t * 1.35f, 0}, {1, 1, 1});
+                if (shadowPass) ml.DrawMeshShadow(shieldPickupMeshes[0], xf);
+                else {
+                    DrawParams sp = DrawParams::Smooth(CColor(255, 255, 255), 0.22f, 90.0f);
+                    sp.emissive = 0.55f;
+                    ml.DrawMeshP(shieldPickupMeshes[0], M_SMOOTH, xf, sp);
+                }
+                break;
+            }
+            case OB_GLIDER_PICKUP: {
+                if (o.extra > 0.0f) break; // on respawn cooldown
+                float bobY = std::sin(t * 2.1f + o.z * 0.5f) * 0.15f;
+                Matrix xf = Xf({o.x, o.y + 1.25f + bobY, o.z}, {0.08f, t * 1.1f, 0}, {1, 1, 1});
+                if (shadowPass) ml.DrawMeshShadow(gliderPickupMeshes[0], xf);
+                else {
+                    DrawParams gp2 = DrawParams::Smooth(CColor(255, 255, 255), 0.32f, 60.0f);
+                    gp2.emissive = 0.42f;
+                    ml.DrawMeshP(gliderPickupMeshes[0], M_SMOOTH, xf, gp2);
+                }
+                break;
+            }
             default: break;
         }
     }
@@ -2224,6 +2906,18 @@ void Level::DrawDynamicProps(MaterialLib& ml, Vector3 focusPos, float t, bool sh
                     glowBatch.Flush(ml, M_GLOW, gp);
                     glowBatch.TryAdd(glowQuadMesh, gxf, CColor(255, 224, 130));
                 }
+            }
+        }
+        for (auto& o : obstacles) {
+            if (o.type != OB_BOOST_PAD && o.type != OB_SHIELD_PICKUP && o.type != OB_GLIDER_PICKUP) continue;
+            Vector3 gp3 = (o.type == OB_BOOST_PAD) ? Vector3{o.x, o.y + 0.15f, o.z} : Vector3{o.x, o.y + 1.15f, o.z};
+            float gr = (o.type == OB_BOOST_PAD) ? o.w * 1.05f : 1.65f;
+            if (Vector3Distance(gp3, cam.position) > 80.0f || !ml.SphereVisible(gp3, gr)) continue;
+            Color hc = (o.type == OB_BOOST_PAD) ? CColor(90, 245, 255) : ((o.type == OB_SHIELD_PICKUP) ? CColor(120, 225, 255) : CColor(255, 210, 95));
+            Matrix gxf = MatMulSeq(MatrixScale(gr * 2.0f, gr * 2.0f, 1.0f), MatMulSeq(rot, MatrixTranslate(gp3.x, gp3.y, gp3.z)));
+            if (!glowBatch.TryAdd(glowQuadMesh, gxf, hc)) {
+                glowBatch.Flush(ml, M_GLOW, gp);
+                glowBatch.TryAdd(glowQuadMesh, gxf, hc);
             }
         }
         if (glowBatch.vertCount > 0) {

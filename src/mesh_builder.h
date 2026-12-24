@@ -78,8 +78,10 @@ struct MeshBuilder {
     // Capsule along segment from A to B (rounded ends)
     void AddCapsule(Vector3 a, Vector3 b, float ra, float rb, int segs, Matrix xf, Color col);
 
-    // Wedge mesh (ramp): rectangular base [x0..x1] [z0..z1], top goes from yTopZ0 at z0 to yTopZ1 at z1, bottom flat at yBase
-    void AddRampSolid(float x0, float x1, float z0, float z1, float yBase, float yTopZ0, float yTopZ1, Matrix xf, Color topCol, Color sideCol, float kU = 0.125f, float kV = 0.125f);
+    // Wedge / slope slab mesh: rectangular span [x0..x1]x[z0..z1], top from yTopZ0 at z0 to yTopZ1 at z1.
+    // Bottom follows yBase at z0 and yBaseZ1 at z1 (defaults to yBase when omitted -> constant-thickness slope slab).
+    // All face normals are outward; upN.y is always positive for non-vertical slopes.
+    void AddRampSolid(float x0, float x1, float z0, float z1, float yBase, float yTopZ0, float yTopZ1, Matrix xf, Color topCol, Color sideCol, float kU = 0.125f, float kV = 0.125f, float yBaseZ1 = -1e9f);
 
     // Upload all geometry as a list of Meshes (splits into <=60000 vertex chunks safely)
     std::vector<Mesh> BuildMeshes() const;

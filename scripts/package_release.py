@@ -4,9 +4,9 @@
 
 Usage:
   python3 scripts/package_release.py
-  python3 scripts/package_release.py --exe dist/奶酪轮上的小鼠.exe --out dist/RollyMouse-v3.1.0-Windows-x64.zip
+  python3 scripts/package_release.py --exe dist/奶酪轮上的小鼠.exe --out dist/RollyMouse-v3.2.0-Windows-x64.zip
 
-Zip layout (matches official v3.1 release):
+Zip layout (matches official v3.2 release):
   奶酪轮上的小鼠/奶酪轮上的小鼠.exe
   奶酪轮上的小鼠/使用说明.txt
   奶酪轮上的小鼠/使用说明与玩法指南.md
@@ -32,8 +32,8 @@ def sha256_file(path):
 def main():
     ap = argparse.ArgumentParser(description="Package Rolly Mouse Windows release zip")
     ap.add_argument("--exe", default=os.path.join(ROOT, "dist", "奶酪轮上的小鼠.exe"))
-    ap.add_argument("--out", default=os.path.join(ROOT, "dist", "RollyMouse-v3.1.0-Windows-x64.zip"))
-    ap.add_argument("--version", default="v3.1.0", help="Used for SHA256SUMS naming")
+    ap.add_argument("--out", default=os.path.join(ROOT, "dist", "RollyMouse-v3.2.0-Windows-x64.zip"))
+    ap.add_argument("--version", default="v3.2.0", help="Used for SHA256SUMS naming")
     args = ap.parse_args()
 
     exe = os.path.abspath(args.exe)
@@ -54,7 +54,7 @@ def main():
             p = os.path.join(ROOT, "packaging", fn)
             if os.path.isfile(p):
                 add_file(p, fn)
-        rep = os.path.join(ROOT, "docs", "selftest_report_v3.1.txt")
+        rep = os.path.join(ROOT, "docs", "selftest_report_v3.2.txt")
         if os.path.isfile(rep):
             add_file(rep, "自测报告.txt")
         shot_dir = os.path.join(ROOT, "docs", "screenshots")

@@ -290,49 +290,55 @@ void MeshBuilder::AddCapsule(Vector3 a, Vector3 b, float ra, float rb, int segs,
     AddRevolveY(prof, segs, local, col, false, 1.0f);
 }
 
-void MeshBuilder::AddRampSolid(float x0, float x1, float z0, float z1, float yBase, float yTopZ0, float yTopZ1, Matrix xf, Color topCol, Color sideCol, float kU, float kV) {
+void MeshBuilder::AddRampSolid(float x0, float x1, float z0, float z1, float yBase, float yTopZ0, float yTopZ1, Matrix xf, Color topCol, Color sideCol, float kU, float kV, float yBaseZ1) {
     Matrix nm = NormalMat(xf);
-    // Top quad: p0=(x0,yTopZ0,z0), p1=(x1,yTopZ0,z0), p2=(x1,yTopZ1,z1), p3=(x0,yTopZ1,z1)
-    Vector3 upN = Vector3Normalize({0, (z1 - z0), -(yTopZ1 - yTopZ0)});
-    if (std::abs(upN.y) < 1e-4f) upN = {0, 1, 0};
-    auto V = [&](Vector3 p, Vector3 n, float u, float vv, Color c) { return AddVert(Vector3Transform(p, xf), TransformN(n, nm), u, vv, c); };
+    const float yb1 = (yBaseZ1 > -1e8f) ? yBaseZ1 : yBase;
+    const float dz = (std::abs(z1 - z0) > 1e-4f) ? (z1 - z0) : -1e-4f;
+    // Slope plane satisfies y = y0 + slope*(z - z0), so outward top normal is (0, 1, -slope) -> always points UP!
+    const Vector3 upN = Vector3Normalize({0.0f, 1.0f, -(yTopZ1 - yTopZ0) / dz});
+    const Vector3 dnN = Vector3Scale(upN, -1.0f);
+    const Vector3 z0OutN = Vector3Normalize({0.0f, 0.0f, z0 - z1});
+    const Vector3 z1OutN = Vector3Scale(z0OutN, -1.0f);
+    auto V = [&](Vector3 p, Vector3 n, float u, float vv, Color c) { return AddVert(Vector3Transform(p, xf), Vector3Normalize(TransformN(n, nm)), u, vv, c); };
+
+    // Top slope quad (normal points upward; PushTriIdx aligns CCW winding to upN so never backface-culled from above)
     uint32_t a = V({x0, yTopZ0, z0}, upN, z0 * kU, x0 * kV, topCol);
     uint32_t b = V({x1, yTopZ0, z0}, upN, z0 * kU, x1 * kV, topCol);
     uint32_t c = V({x1, yTopZ1, z1}, upN, z1 * kU, x1 * kV, topCol);
     uint32_t d = V({x0, yTopZ1, z1}, upN, z1 * kU, x0 * kV, topCol);
     PushTriIdx(a, b, c); PushTriIdx(a, c, d);
 
-    // Side left (-X) and right (+X)
+    // Side left (-X) and right (+X) — constant-thickness slab with per-end bottom height (yBase at z0, yb1 at z1)
     uint32_t l0 = V({x0, yBase, z0}, {-1,0,0}, z0 * kU, yBase * kV, sideCol);
-    uint32_t l1 = V({x0, yBase, z1}, {-1,0,0}, z1 * kU, yBase * kV, sideCol);
+    uint32_t l1 = V({x0, yb1, z1}, {-1,0,0}, z1 * kU, yb1 * kV, sideCol);
     uint32_t l2 = V({x0, yTopZ1, z1}, {-1,0,0}, z1 * kU, yTopZ1 * kV, sideCol);
     uint32_t l3 = V({x0, yTopZ0, z0}, {-1,0,0}, z0 * kU, yTopZ0 * kV, sideCol);
     PushTriIdx(l0, l1, l2); PushTriIdx(l0, l2, l3);
 
     uint32_t r0 = V({x1, yBase, z0}, {1,0,0}, z0 * kU, yBase * kV, sideCol);
-    uint32_t r1 = V({x1, yBase, z1}, {1,0,0}, z1 * kU, yBase * kV, sideCol);
+    uint32_t r1 = V({x1, yb1, z1}, {1,0,0}, z1 * kU, yb1 * kV, sideCol);
     uint32_t r2 = V({x1, yTopZ1, z1}, {1,0,0}, z1 * kU, yTopZ1 * kV, sideCol);
     uint32_t r3 = V({x1, yTopZ0, z0}, {1,0,0}, z0 * kU, yTopZ0 * kV, sideCol);
     PushTriIdx(r0, r1, r2); PushTriIdx(r0, r2, r3);
 
-    // Front z0 cap & back z1 cap
-    uint32_t f0 = V({x0, yBase, z0}, {0,0,-1}, x0 * kU, yBase * kV, sideCol);
-    uint32_t f1 = V({x1, yBase, z0}, {0,0,-1}, x1 * kU, yBase * kV, sideCol);
-    uint32_t f2 = V({x1, yTopZ0, z0}, {0,0,-1}, x1 * kU, yTopZ0 * kV, sideCol);
-    uint32_t f3 = V({x0, yTopZ0, z0}, {0,0,-1}, x0 * kU, yTopZ0 * kV, sideCol);
+    // End cap at z0 (outward away from z1) & end cap at z1 (outward away from z0)
+    uint32_t f0 = V({x0, yBase, z0}, z0OutN, x0 * kU, yBase * kV, sideCol);
+    uint32_t f1 = V({x1, yBase, z0}, z0OutN, x1 * kU, yBase * kV, sideCol);
+    uint32_t f2 = V({x1, yTopZ0, z0}, z0OutN, x1 * kU, yTopZ0 * kV, sideCol);
+    uint32_t f3 = V({x0, yTopZ0, z0}, z0OutN, x0 * kU, yTopZ0 * kV, sideCol);
     PushTriIdx(f0, f1, f2); PushTriIdx(f0, f2, f3);
 
-    uint32_t k0 = V({x0, yBase, z1}, {0,0,1}, x0 * kU, yBase * kV, sideCol);
-    uint32_t k1 = V({x1, yBase, z1}, {0,0,1}, x1 * kU, yBase * kV, sideCol);
-    uint32_t k2 = V({x1, yTopZ1, z1}, {0,0,1}, x1 * kU, yTopZ1 * kV, sideCol);
-    uint32_t k3 = V({x0, yTopZ1, z1}, {0,0,1}, x0 * kU, yTopZ1 * kV, sideCol);
+    uint32_t k0 = V({x0, yb1, z1}, z1OutN, x0 * kU, yb1 * kV, sideCol);
+    uint32_t k1 = V({x1, yb1, z1}, z1OutN, x1 * kU, yb1 * kV, sideCol);
+    uint32_t k2 = V({x1, yTopZ1, z1}, z1OutN, x1 * kU, yTopZ1 * kV, sideCol);
+    uint32_t k3 = V({x0, yTopZ1, z1}, z1OutN, x0 * kU, yTopZ1 * kV, sideCol);
     PushTriIdx(k0, k1, k2); PushTriIdx(k0, k2, k3);
 
-    // Bottom face
-    uint32_t b0 = V({x0, yBase, z0}, {0,-1,0}, 0, 0, sideCol);
-    uint32_t b1 = V({x1, yBase, z0}, {0,-1,0}, 1, 0, sideCol);
-    uint32_t b2 = V({x1, yBase, z1}, {0,-1,0}, 1, 1, sideCol);
-    uint32_t b3 = V({x0, yBase, z1}, {0,-1,0}, 0, 1, sideCol);
+    // Bottom face (parallel to slope, pointing down)
+    uint32_t b0 = V({x0, yBase, z0}, dnN, 0, 0, sideCol);
+    uint32_t b1 = V({x1, yBase, z0}, dnN, 1, 0, sideCol);
+    uint32_t b2 = V({x1, yb1, z1}, dnN, 1, 1, sideCol);
+    uint32_t b3 = V({x0, yb1, z1}, dnN, 0, 1, sideCol);
     PushTriIdx(b0, b1, b2); PushTriIdx(b0, b2, b3);
 }
 

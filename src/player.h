@@ -15,7 +15,11 @@ enum GameEventType {
     EV_BOUNCE_PAD,
     EV_DASH,
     EV_RESPAWN,
-    EV_PERFECT_LAND
+    EV_PERFECT_LAND,
+    EV_SHIELD_PICKUP,   // picked up bubble shield charge (value = new charges)
+    EV_SHIELD_ABSORB,   // shield absorbed an impact/fall (value = remaining charges)
+    EV_GLIDER_PICKUP,   // picked up glider wing (value = gliderFuel)
+    EV_BOOST_PAD        // crossed neon acceleration pad (value = boost strength)
 };
 
 struct EventMsg {
@@ -171,6 +175,24 @@ struct Player {
     Mesh tailMesh = {0}, scarfMesh = {0};
     std::vector<Mesh> wheelParts[3];
 
+    // v3.2 new mechanics & power-ups state
+    int shieldCharges = 0;           // 0..2 bubble shield charges (absorbs hard impacts / knock-offs)
+    float shieldCooldown = 0.0f;     // brief i-frame after a shield absorbs a hit
+    bool hasGlider = false;          // unlocked for this run once glider pickup collected
+    float gliderFuel = 100.0f;       // 0..100 stamina for gliding (recharges on ground)
+    bool gliderActive = false;       // currently gliding in air
+    bool gliderLatch = false;        // true while Space is held to glide (not charging a ground jump)
+    float gliderAnimW = 0.0f;        // smooth 0..1 wing unfold animation (no snapping!)
+    bool spaceReleasedSinceJump = true; // must release Space after jump before holding to glide
+    int groundSurfaceType = 0;       // surfType of platform under wheel (0 wood, 1 ice)
+    bool onIceSurface = false;       // grounded on ice right now
+    float boostFlash = 0.0f;         // 0..1 visual speed feedback after boost pad
+    float boostPadGrace = 0.0f;      // >0 right after spawn/respawn: boost pads won't fling a resting player
+    float lastBoostTime = -10.0f;
+
+    Mesh shieldBubbleMesh = {0};          // unit-radius-0.5 sphere for bubble shield
+    std::vector<Mesh> gliderWingParts[2]; // [0] fabric wings (M_PAINT), [1] frame rods (M_DARKWOOD)
+
     std::vector<EventMsg> events;
 
     void Init();
@@ -181,6 +203,7 @@ struct Player {
     float ChargePower01() const { return charging ? Clampf(chargeHold / 0.45f, 0.0f, 1.0f) : 0.0f; }
     void BeginCharge();
     void QueueJumpRelease(float heldSec);
+    void StartFallOff(const Level& lv, Vector3 pushDir, float impactSpeed); // knock-off impact entry (shield-aware)
     void StepPhysics(Level& lv, float dt, const PlayerInput& in);
     void UpdateVisuals(const Level& lv, float dt, float alpha);
     void Draw(MaterialLib& ml, bool shadowPass);
@@ -194,7 +217,6 @@ struct Player {
 
 private:
     void StepFreeWheel(const Level& lv, float dt);
-    void StartFallOff(const Level& lv, Vector3 pushDir, float impactSpeed);
     void ResolveRideCollisions(Level& lv, float dt);
     void ResolveFootCollisions(const Level& lv, float dt);
     void UpdateGameplayTriggers(Level& lv, float dt);
@@ -202,4 +224,5 @@ private:
     void StepVerletSubstep(const Level& lv, const Matrix& mRoot, const Matrix& mWheel, Vector3 mouseVel, Vector3 rootPos, float dt);
     void WriteScarfMesh();
     void WriteTailMesh();
+    void DrawGearAttachments(MaterialLib& ml);
 };

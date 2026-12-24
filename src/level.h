@@ -13,6 +13,11 @@ struct Platform {
     float thick = 0.88f;
     int stripe = 0;      // 0 yellow, 1 blue, 2 red, 3 none
     bool isDeck = false;
+    int surfType = 0;    // 0 normal wood, 1 ice (low friction), 2 crumble (shakes then breaks, respawns)
+    float crumbleTimer = -1.0f; // <0 intact idle; >=0 shaking countdown (breaks at 0.80s)
+    float respawnTimer = 0.0f;  // >0 fallen & hidden countdown until rebuild
+    float popScale = 1.0f;      // spawn pop-in animation scale (1 = full size)
+    bool IsSolid() const { return surfType != 2 || respawnTimer <= 0.0f; }
 };
 
 struct Ramp {
@@ -40,7 +45,10 @@ enum ObsType {
     OB_SLIDER = 6,       // sliding icon block
     OB_BOUNCE_PAD = 7,   // squishy cheese bounce cushion
     OB_STEAM_VENT = 8,   // periodic upward steam jet / launch pad
-    OB_ROLL_CHEESE = 9   // large rolling cheese wheel/ball moving across path
+    OB_ROLL_CHEESE = 9,  // large rolling cheese wheel/ball moving across path
+    OB_BOOST_PAD = 10,   // neon chevron acceleration pad (extra cooldown timer in extra)
+    OB_SHIELD_PICKUP = 11, // shield bubble pickup (respawn cooldown in extra, available when extra<=0)
+    OB_GLIDER_PICKUP = 12  // glider wing pickup (respawn cooldown in extra, available when extra<=0)
 };
 
 struct Obstacle {
@@ -97,7 +105,11 @@ struct ChunkRender {
     std::vector<Mesh> parts[MAT_COUNT];
 };
 
-// ---- World campaign metadata: 4 big worlds x 4 small levels = 16 sub-levels ----
+// ---- World campaign metadata: 8 big worlds x 4 small levels = 32 sub-levels (96 stars) ----
+constexpr int CAMPAIGN_WORLD_COUNT = 8;
+constexpr int CAMPAIGN_SUBS_PER_WORLD = 4;
+constexpr int CAMPAIGN_TOTAL_SUBS = CAMPAIGN_WORLD_COUNT * CAMPAIGN_SUBS_PER_WORLD;
+constexpr int STANDALONE_MODE_COUNT = 6; // modes 0..5 (0..3 original/remix/ring/kitchen, 4 time-attack, 5 pursuit)
 struct CampaignWorldDef {
     const char* name;
     const char* subtitle;
@@ -110,15 +122,22 @@ struct CampaignSubDef {
     const char* desc;
     float goldTime;   // star 2 target time in seconds
     int starGoal;     // star 3 target cheese stars collected
-    int difficulty;   // 1..5
+    int difficulty;   // 1..5 (and higher for worlds 5-8 signature mix)
 };
-extern const CampaignWorldDef CAMPAIGN_WORLDS[4];
-extern const CampaignSubDef CAMPAIGN_SUBS[4][4];
+extern const CampaignWorldDef CAMPAIGN_WORLDS[CAMPAIGN_WORLD_COUNT];
+extern const CampaignSubDef CAMPAIGN_SUBS[CAMPAIGN_WORLD_COUNT][CAMPAIGN_SUBS_PER_WORLD];
 const char* CampaignSubCode(int w, int s);
 
+struct FixedBalloon {
+    Vector3 pos;
+    float scale = 1.0f;
+    float yaw = 0.0f;
+    Color tint = WHITE;
+};
+
 struct Level {
-    int mode = 0;               // 0 classic 1:1, 1 remix, 2 star-ring stunt, 3 kitchen sunset, 4 campaign
-    int campaignWorld = -1;     // -1 = standalone mode 0..3, 0..3 = campaign world index
+    int mode = 0;               // standalone 0..5 (see STANDALONE_MODE_COUNT), 4 internally for campaign track skin
+    int campaignWorld = -1;     // -1 = standalone mode 0..5, 0..7 = campaign world index
     int campaignSub = 0;        // 0..3 sub-level index within world
     bool IsCampaign() const { return campaignWorld >= 0; }
     float curTime = 0.0f;
@@ -165,10 +184,20 @@ struct Level {
     Mesh balloonBasketMesh = {0};
     bool balloonMeshesReady = false;
 
+    // New v3.2 mechanic dynamic meshes & fixed scenic balloon placements
+    std::vector<Mesh> crumbleDeckMeshes;  // [0] plank slab w/ cracks, [1] dark skirt, [2] red hazard rim
+    std::vector<Mesh> boostPadMeshes;     // [0] pad base + side rails, [1] neon chevron arrows (M_SMOOTH)
+    std::vector<Mesh> shieldPickupMeshes; // [0] floating shield crystal drawn with M_SMOOTH
+    std::vector<Mesh> gliderPickupMeshes; // [0] wing glider pickup drawn with M_SMOOTH
+    std::vector<FixedBalloon> fixedBalloons; // precomputed once per Build — never animated/jittered!
+    std::vector<std::pair<int, Vector3>> mechEvents; // level->gameplay mech events: 1=break, 2=rebuild, 3=shake-start
+
     void Build(int modeId, int campaignW = -1, int campaignSub = 0);
     void BuildCampaignTrack(int world, int sub, std::map<int, MeshBuilder>& builders);
     void Unload();
     void ResetCollectibles();
+    void ResetMechanics();
+    void GenerateFixedBalloons();
     void Update(float t, float dt);
 
     // Draw static chunks, clouds, sky (separate phases)

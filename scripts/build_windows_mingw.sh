@@ -46,7 +46,7 @@ if [ ! -f "$LIBRAYLIB" ] || [ ! -f "$RAYLIB_DIR/include/raylib.h" ]; then
 fi
 
 mkdir -p "$BUILD_DIR" "$(dirname "$OUT_EXE")"
-UNITS=(main player level materials textures mesh_builder audio ui baked_res)
+UNITS=(main player level materials textures mesh_builder audio ui sys_input baked_res)
 PNGS=(cheese_face cheese_face_n cheese_band cheese_band_n plank plank_n dark_wood rind rind_n icons icons_n fur fur_n)
 FLAGS=(-O2 -std=c++17 -Wno-missing-field-initializers -I"$ROOT/src" -I"$RAYLIB_DIR/include")
 if [ -n "${EXTRA_CXXFLAGS:-}" ]; then
@@ -54,7 +54,7 @@ if [ -n "${EXTRA_CXXFLAGS:-}" ]; then
   FLAGS+=($EXTRA_CXXFLAGS)
 fi
 
-echo "== Compiling 9 Windows C++ units with $CXX (-j$JOBS) =="
+echo "== Compiling 10 Windows C++ units with $CXX (-j$JOBS) =="
 pids=()
 for u in "${UNITS[@]}"; do
   "$CXX" "${FLAGS[@]}" -c "src/${u}.cpp" -o "$BUILD_DIR/${u}.o" &
@@ -80,5 +80,5 @@ OBJS+=("$BUILD_DIR/icon_res.o")
 
 echo "== Linking static Windows executable $OUT_EXE =="
 "$CXX" -mwindows -static -static-libgcc -static-libstdc++ "${OBJS[@]}" -o "$OUT_EXE" \
-  "$LIBRAYLIB" -lopengl32 -lgdi32 -lwinmm -luser32 -lkernel32 -lshell32
+  "$LIBRAYLIB" -lopengl32 -lgdi32 -lwinmm -limm32 -luser32 -lkernel32 -lshell32
 echo "Build OK: $OUT_EXE ($(stat -c%s "$OUT_EXE" 2>/dev/null || wc -c < "$OUT_EXE") bytes)"

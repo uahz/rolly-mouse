@@ -322,6 +322,31 @@ void Player::Init() {
 
     BuildCheeseWheelMeshes(1.0f, wheelParts);
 
+    // v3.2 gear meshes: bubble shield sphere & red/cream hang-glider wings with bamboo struts
+    {
+        MeshBuilder sb;
+        sb.AddSphere({0.5f, 0.5f, 0.5f}, 32, 20, MatrixIdentity(), CColor(120, 236, 255));
+        shieldBubbleMesh = sb.BuildOne();
+
+        MeshBuilder wb, rb;
+        // Left & right delta wings (mounted above shoulders, swept back toward +Z)
+        for (int s : {-1, 1}) {
+            float side = (float)s;
+            Matrix wxf = Xf({side * 0.42f, 0.03f, 0.12f}, {0.06f, side * 0.34f, side * -0.12f});
+            wb.AddBox({0.84f, 0.022f, 0.42f}, wxf, CColor(218, 32, 38), GRAIN_Z, 0.5f, 1.0f);
+            wb.AddBox({0.56f, 0.026f, 0.10f}, MatMulSeq(MatrixTranslate(0, 0.002f, -0.12f), wxf), CColor(250, 242, 224), GRAIN_Z);
+            wb.AddBox({0.32f, 0.026f, 0.07f}, MatMulSeq(MatrixTranslate(0, 0.003f, 0.11f), wxf), CColor(250, 198, 42), GRAIN_Z);
+            // Wingtip rounded caps
+            wb.AddSphere({0.035f, 0.018f, 0.21f}, 10, 8, MatMulSeq(MatrixTranslate(side * 0.41f, 0.0f, 0.0f), wxf), CColor(196, 26, 32));
+            // Frame spars & kingpost struts
+            rb.AddCapsule({0, -0.24f, -0.06f}, {side * 0.80f, 0.01f, 0.24f}, 0.016f, 0.013f, 8, MatrixIdentity(), Pal::DarkWood);
+            rb.AddCapsule({0, -0.24f, -0.06f}, {side * 0.10f, 0.02f, -0.14f}, 0.018f, 0.018f, 8, MatrixIdentity(), Pal::DarkWood);
+        }
+        rb.AddCapsule({0, -0.28f, 0.02f}, {0, 0.10f, 0.06f}, 0.022f, 0.020f, 8, MatrixIdentity(), Pal::DarkWood);
+        gliderWingParts[0] = wb.BuildMeshes();
+        gliderWingParts[1] = rb.BuildMeshes();
+    }
+
     sSquash = Spring1D{}; sBrake = Spring1D{}; sChargeSink = Spring1D{};
     animBrake = 0.0f; animChargeSink = 0.0f; brakeHeld = false;
     sAirW = Spring1D{}; sFootW = Spring1D{}; sClimbW = Spring1D{}; sChargeW = Spring1D{}; sSpeed = Spring1D{};
@@ -344,6 +369,11 @@ void Player::Unload() {
     for (int i = 0; i < 3; ++i) {
         for (auto& m : wheelParts[i]) if (m.vaoId != 0 || m.vertices != nullptr) UnloadMesh(m);
         wheelParts[i].clear();
+    }
+    um(shieldBubbleMesh);
+    for (int i = 0; i < 2; ++i) {
+        for (auto& m : gliderWingParts[i]) if (m.vaoId != 0 || m.vertices != nullptr) UnloadMesh(m);
+        gliderWingParts[i].clear();
     }
 }
 
@@ -398,6 +428,10 @@ void Player::ResetForLevel(const Level& lv, int cpIndex) {
     renderVelWorld = {0, 0, 0};
     prevRootWorld = renderMouseAnchor;
     prevRenderH = renderHeading;
+    shieldCharges = 0; shieldCooldown = 0.0f;
+    hasGlider = false; gliderFuel = 100.0f; gliderActive = false; gliderLatch = false; gliderAnimW = 0.0f;
+    spaceReleasedSinceJump = true; groundSurfaceType = 0; onIceSurface = false; boostFlash = 0.0f; lastBoostTime = -10.0f;
+    boostPadGrace = 1.5f;
     verletInit = false;
     events.clear();
 }
@@ -428,6 +462,8 @@ void Player::RespawnAtCheckpoint(const Level& lv) {
     lastGroundRefY = groundY;
     renderVelWorld = {0, 0, 0};
     sSquash.x = -0.10f; sSquash.v = 0.0f;
+    gliderActive = false; gliderLatch = false; gliderAnimW = 0.0f; spaceReleasedSinceJump = true; boostFlash = 0.0f; onIceSurface = false;
+    boostPadGrace = 1.5f;
     verletInit = false; // re-pin scarf & tail at new location so they don't stretch across map
     events.push_back({EV_RESPAWN, pos, 0.0f});
 }
@@ -451,6 +487,17 @@ void Player::QueueJumpRelease(float heldSec) {
 void Player::StartFallOff(const Level& lv, Vector3 pushDir, float impactSpeed) {
     (void)lv;
     if (state != RIDE) return;
+    // Bubble shield absorbs the impact that would knock mouse off the wheel
+    if (shieldCharges > 0 && shieldCooldown <= 0.0f) {
+        shieldCharges--;
+        shieldCooldown = 1.25f;
+        gliderActive = false; gliderLatch = false;
+        vel.x *= 0.32f; vel.z *= 0.32f;
+        vel.y = std::max(vel.y, 4.8f);
+        sSquash.v -= 3.8f; sEarWiggle.v += 6.0f;
+        events.push_back({EV_SHIELD_ABSORB, pos, (float)shieldCharges});
+        return;
+    }
     state = FOOT;
     charging = false; chargeHold = 0;
     sTurnActive = false;
@@ -498,6 +545,7 @@ void Player::StepFreeWheel(const Level& lv, float dt) {
     float bestY = -1e9f;
     float px = freeWheelPos.x, pz = freeWheelPos.z;
     for (auto& p : lv.platforms) {
+        if (!p.IsSolid()) continue;
         if (std::abs(px - p.x) > p.w * 0.5f + 0.2f || std::abs(pz - p.z) > p.d * 0.5f + 0.2f) continue;
         float ox = std::max(p.x - p.w * 0.5f - px, px - (p.x + p.w * 0.5f));
         float oz = std::max(p.z - p.d * 0.5f - pz, pz - (p.z + p.d * 0.5f));
@@ -586,6 +634,9 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
     climbCooldown = std::max(0.0f, climbCooldown - dt);
     dashCooldown = std::max(0.0f, dashCooldown - dt);
     rushTimer = std::max(0.0f, rushTimer - dt);
+    shieldCooldown = std::max(0.0f, shieldCooldown - dt);
+    boostFlash = std::max(0.0f, boostFlash - dt * 1.8f);
+    boostPadGrace = std::max(0.0f, boostPadGrace - dt);
     if (trickActive) {
         trickTimer += dt;
         if (trickTimer >= TRICK_DUR) { trickActive = false; trickTimer = 0.0f; trickAngle = 0.0f; }
@@ -639,6 +690,7 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
             timeSinceJump = 0.0f;
             hasPendingJump = false;
             charging = false;
+            gliderActive = false; gliderLatch = false;
             chargeHold = 0.0f;
             jumps++;
             airDashAvailable = true;
@@ -762,6 +814,7 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
             // Find ground under wheel for settle
             groundY = pos.y - WHEEL_R;
             for (auto& p : lv.platforms) {
+        if (!p.IsSolid()) continue;
                 if (pos.x >= p.x - p.w * 0.5f && pos.x <= p.x + p.w * 0.5f && pos.z >= p.z - p.d * 0.5f && pos.z <= p.z + p.d * 0.5f) {
                     groundY = std::max(groundY, p.top);
                 }
@@ -795,10 +848,24 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
 
     // ---------------- RIDING THE WHEEL ----------------
     timeSinceJump += dt;
-    if (onGround) { coyoteTimer = 0.22f; lastGroundRefY = groundY; }
-    else coyoteTimer = std::max(0.0f, coyoteTimer - dt);
+    if (onGround) {
+        coyoteTimer = 0.22f; lastGroundRefY = groundY;
+        gliderLatch = false; gliderActive = false;
+        gliderFuel = std::min(100.0f, gliderFuel + 38.0f * dt);
+    } else {
+        coyoteTimer = std::max(0.0f, coyoteTimer - dt);
+    }
+    if (!in.spaceHeld) spaceReleasedSinceJump = true;
+    // Glider latch: hold Space in mid-air (after jump / after releasing Space) to unfold wings; never hijacks ground jump charge
+    if (in.spaceHeld && !hasPendingJump && !onGround && coyoteTimer <= 0.0f && timeSinceJump > 0.14f && spaceReleasedSinceJump) {
+        gliderLatch = true;
+    } else if (!in.spaceHeld || onGround) {
+        gliderLatch = false;
+        if (!in.spaceHeld) spaceReleasedSinceJump = true;
+    }
+    gliderActive = (gliderLatch && hasGlider && gliderFuel > 0.6f && !onGround && dashTimer <= 0.0f && vel.y < 3.6f);
 
-    if (in.spaceHeld && !hasPendingJump) {
+    if (in.spaceHeld && !hasPendingJump && !gliderLatch) {
         if (!charging) { charging = true; chargeHold = 0.0f; }
         chargeHold = std::min(2.0f, chargeHold + dt);
     } else if (!in.spaceHeld && charging) {
@@ -809,6 +876,7 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
     // Original ability: Air Backflip Stunt (Q / Left click while airborne) -> pop + forward burst + tuck flip
     if (in.trickPressed && state == RIDE && !onGround && timeSinceJump > 0.05f && !trickActive) {
         trickActive = true; trickTimer = 0.0f; trickAngle = 0.0f;
+        gliderActive = false; gliderLatch = false;
         vel.y = std::max(vel.y, 1.2f) + 2.6f;
         Vector3 fwdT = {-std::sin(heading), 0, -std::cos(heading)};
         vel.x += fwdT.x * 1.6f; vel.z += fwdT.z * 1.6f;
@@ -847,6 +915,8 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
         }
     }
 
+    onIceSurface = (onGround && groundSurfaceType == 1);
+
     float steer = (in.d ? 1.0f : 0.0f) - (in.a ? 1.0f : 0.0f);
 
     // S = PURE BRAKE: decelerates to a full stop, never turns heading, never reverses heading/camera
@@ -858,43 +928,50 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
 
     float hSpeedBefore = std::hypot(vel.x, vel.z);
     float speedNorm = Clampf(hSpeedBefore / 9.0f, 0.0f, 1.5f);
-    float steerRate = onGround ? Lerpf(3.6f, 2.1f, Clampf(speedNorm, 0.0f, 1.0f)) : 1.7f;
+    float steerRate = gliderActive ? 2.55f : (onGround ? Lerpf(3.6f, 2.1f, Clampf(speedNorm, 0.0f, 1.0f)) : 1.7f);
+    if (onIceSurface) steerRate *= 0.68f; // ice drift: delayed turn-in response, S still pure brakes
     float steerEff = onGround ? Clampf(0.45f + speedNorm, 0.45f, 1.0f) : 0.65f;
+    if (gliderActive) steerEff = 0.85f;
     heading -= steer * steerRate * steerEff * dt; // steering only via A/D (arrows are camera-only)
 
     Vector3 fwd = {-std::sin(heading), 0, -std::cos(heading)};
     float along = vel.x * fwd.x + vel.z * fwd.z;
     Vector3 latV = {vel.x - fwd.x * along, 0, vel.z - fwd.z * along};
-    latV = Vector3Scale(latV, std::exp(-(onGround ? 9.0f : 1.1f) * dt));
+    latV = Vector3Scale(latV, std::exp(-(onGround ? (onIceSurface ? 1.05f : 9.0f) : (gliderActive ? 3.8f : 1.1f)) * dt));
 
     float maxRun = (rushTimer > 0.0f) ? 13.4f : 9.2f;
     float targetAlong = (throttle > 0) ? maxRun * throttle : 0.0f;
+    if (gliderActive) targetAlong = braking ? 0.0f : (throttle > 0 ? 13.8f : 12.2f);
     if (braking) {
         // Strong pure deceleration toward zero along track heading; clamped so speed never crosses into reverse
-        float brakeDec = onGround ? 26.0f : 9.0f;
+        float brakeDec = onGround ? (onIceSurface ? 16.0f : 26.0f) : (gliderActive ? 15.0f : 9.0f);
         along = (along > 0.0f) ? std::max(0.0f, along - brakeDec * dt) : std::min(0.0f, along + brakeDec * dt);
-        latV = Vector3Scale(latV, std::exp(-(onGround ? 16.0f : 4.0f) * dt));
-    } else if (throttle > 0) {
-        float accLam = onGround ? (rushTimer > 0.0f ? 6.5f : (charging ? 2.8f : 3.8f)) : (rushTimer > 0.0f ? 2.2f : 0.85f);
+        latV = Vector3Scale(latV, std::exp(-(onGround ? (onIceSurface ? 8.0f : 16.0f) : 4.0f) * dt));
+    } else if (throttle > 0 || gliderActive) {
+        float accLam = gliderActive ? 3.8f : (onGround ? (rushTimer > 0.0f ? 6.5f : (charging ? 2.8f : (onIceSurface ? 1.55f : 3.8f))) : (rushTimer > 0.0f ? 2.2f : 0.85f));
         if (along < targetAlong) along = ExpDampf(along, targetAlong, accLam, dt);
-        else along = ExpDampf(along, targetAlong, onGround ? 1.8f : 0.5f, dt); // gentle coast down from boost
+        else along = ExpDampf(along, targetAlong, (boostFlash > 0.0f ? 0.42f : (onIceSurface ? 0.35f : (onGround ? 1.8f : 0.5f))), dt); // gentle coast down from boost
     } else if (onGround) {
-        float dec = 9.5f * dt;
+        float dec = (onIceSurface ? 1.05f : 9.5f) * dt;
         along = (along > 0) ? std::max(0.0f, along - dec) : std::min(0.0f, along + dec);
-        along *= std::exp(-1.8f * dt);
+        along *= std::exp(-(onIceSurface ? 0.20f : 1.8f) * dt);
     } else {
-        along *= std::exp(-0.18f * dt);
+        along *= std::exp(-(boostFlash > 0.0f ? 0.05f : 0.18f) * dt);
     }
 
     vel.x = fwd.x * along + latV.x;
     vel.z = fwd.z * along + latV.z;
 
-    // Gravity / dash motion
+    // Gravity / dash / glide motion
     if (dashTimer > 0.0f) {
         dashTimer -= dt;
         vel.x = dashDir.x * 25.0f;
         vel.z = dashDir.z * 25.0f;
         vel.y = dashDir.y * 25.0f - 3.0f;
+    } else if (gliderActive) {
+        vel.y = ExpDampf(vel.y, -2.35f, 7.5f, dt); // buoyant canopy descent
+        gliderFuel = std::max(0.0f, gliderFuel - 22.0f * dt);
+        if (gliderFuel <= 0.0f) { gliderActive = false; gliderLatch = false; }
     } else {
         vel.y -= GRAVITY * dt;
         vel.y = std::max(vel.y, -38.0f);
@@ -923,6 +1000,7 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
             if (prevB >= topY - 0.06f && curB <= topY + 0.03f && topY > preBestY) preBestY = topY;
         };
         for (auto& pf : lv.platforms) {
+                if (!pf.IsSolid()) continue;
             if (std::abs(pos.z - pf.z) > pf.d * 0.5f + 2.0f || std::abs(pos.x - pf.x) > pf.w * 0.5f + 2.0f) continue;
             preSup(pf.x - pf.w * 0.5f, pf.x + pf.w * 0.5f, pf.z - pf.d * 0.5f, pf.z + pf.d * 0.5f, pf.top, edgeBase);
         }
@@ -961,7 +1039,8 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
     float prevBottom = prevPos.y - WHEEL_R;
     float bottom = pos.y - WHEEL_R;
 
-    auto considerSupport = [&](float minX, float maxX, float minZ, float maxZ, float topY, float edgeTol) {
+    int bestSurf = 0;
+    auto considerSupport = [&](float minX, float maxX, float minZ, float maxZ, float topY, float edgeTol, int stype = 0) {
         float ox = std::max({minX - pos.x, pos.x - maxX, 0.0f});
         float oz = std::max({minZ - pos.z, pos.z - maxZ, 0.0f});
         if (ox * ox + oz * oz > edgeTol * edgeTol) return;
@@ -970,12 +1049,13 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
             if (prevBottom >= topY - 0.06f && bottom <= topY + 0.03f) ok = true;
             else if (wasOnGround && vel.y <= 0.1f && timeSinceJump > 0.10f && std::abs(bottom - topY) < 0.28f) ok = true;
         }
-        if (ok && topY > bestY) bestY = topY;
+        if (ok && topY > bestY) { bestY = topY; bestSurf = stype; }
     };
 
     for (auto& p : lv.platforms) {
+        if (!p.IsSolid()) continue;
         if (std::abs(pos.z - p.z) > p.d * 0.5f + 2.0f || std::abs(pos.x - p.x) > p.w * 0.5f + 2.0f) continue;
-        considerSupport(p.x - p.w * 0.5f, p.x + p.w * 0.5f, p.z - p.d * 0.5f, p.z + p.d * 0.5f, p.top, edgeBase);
+        considerSupport(p.x - p.w * 0.5f, p.x + p.w * 0.5f, p.z - p.d * 0.5f, p.z + p.d * 0.5f, p.top, edgeBase, p.surfType);
     }
     for (auto& r : lv.ramps) {
         if (pos.x >= r.x - r.w * 0.5f + 0.02f && pos.x <= r.x + r.w * 0.5f - 0.02f && pos.z <= r.z0 + 0.1f && pos.z >= r.z1 - 0.05f) {
@@ -1004,6 +1084,8 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
         if (vel.y < 0) vel.y = 0.0f;
         onGround = true;
         groundY = bestY;
+        groundSurfaceType = bestSurf;
+        onIceSurface = (bestSurf == 1);
         coyoteTimer = 0.22f;
         airDashAvailable = true;
         dashTimer = 0.0f;
@@ -1020,9 +1102,18 @@ void Player::StepPhysics(Level& lv, float dt, const PlayerInput& in) {
     }
 
     // Trigger gameplay pickups, bounce pads, rings, checkpoints, win, and out-of-bounds check
+    if (!onGround) { groundSurfaceType = 0; onIceSurface = false; }
     UpdateGameplayTriggers(lv, dt);
     if (state != RIDE) return;
-    if (pos.y < -14.5f || pos.y - WHEEL_R < lastGroundRefY - 10.5f) {
+    float abyssAbs = gliderActive ? -34.0f : -14.5f;
+    float abyssRel = gliderActive ? 23.0f : 10.5f;
+    if (pos.y < abyssAbs || pos.y - WHEEL_R < lastGroundRefY - abyssRel) {
+        if (shieldCharges > 0) {
+            shieldCharges--; shieldCooldown = 1.5f;
+            RespawnAtCheckpoint(lv);
+            events.push_back({EV_SHIELD_ABSORB, pos, (float)shieldCharges});
+            return;
+        }
         falls++;
         RespawnAtCheckpoint(lv);
         return;
@@ -1253,6 +1344,7 @@ void Player::ResolveRideCollisions(Level& lv, float dt) {
         relaxMoved = 0.0f;
         // Platform skirt side push only when wheel bottom is meaningfully below platform top (topMargin 0.28m)
         for (auto& p : lv.platforms) {
+        if (!p.IsSolid()) continue;
             if (std::abs(pos.x - p.x) > p.w * 0.5f + 2.5f || std::abs(pos.z - p.z) > p.d * 0.5f + 2.5f) continue;
             float minX = p.x - p.w * 0.5f, maxX = p.x + p.w * 0.5f;
             float minZ = p.z - p.d * 0.5f, maxZ = p.z + p.d * 0.5f;
@@ -1346,6 +1438,7 @@ void Player::ResolveRideCollisions(Level& lv, float dt) {
 
     // Ceiling bump if jumping up into platform underside
     for (auto& p : lv.platforms) {
+        if (!p.IsSolid()) continue;
         if (std::abs(pos.x - p.x) > p.w * 0.5f + 2.5f || std::abs(pos.z - p.z) > p.d * 0.5f + 2.5f) continue;
         float minX = p.x - p.w * 0.5f, maxX = p.x + p.w * 0.5f;
         float minZ = p.z - p.d * 0.5f, maxZ = p.z + p.d * 0.5f;
@@ -1394,6 +1487,7 @@ void Player::ResolveFootCollisions(const Level& lv, float dt) {
         footBoxPush(sb.minX, sb.maxX, sb.minY, sb.maxY, sb.minZ, sb.maxZ);
     }
     for (auto& p : lv.platforms) {
+        if (!p.IsSolid()) continue;
         footBoxPush(p.x - p.w * 0.5f, p.x + p.w * 0.5f, p.top - p.thick, p.top, p.z - p.d * 0.5f, p.z + p.d * 0.5f);
     }
     for (auto& o : lv.obstacles) {
@@ -1447,7 +1541,8 @@ void Player::ResolveFootCollisions(const Level& lv, float dt) {
         }
         if (ok && topY > bestY) bestY = topY;
     };
-    for (auto& p : lv.platforms) considerFoot(p.x - p.w * 0.5f, p.x + p.w * 0.5f, p.z - p.d * 0.5f, p.z + p.d * 0.5f, p.top);
+    for (auto& p : lv.platforms) {
+        if (!p.IsSolid()) continue; considerFoot(p.x - p.w * 0.5f, p.x + p.w * 0.5f, p.z - p.d * 0.5f, p.z + p.d * 0.5f, p.top); }
     for (auto& r : lv.ramps) {
         if (footPos.x >= r.x - r.w * 0.5f && footPos.x <= r.x + r.w * 0.5f && footPos.z <= r.z0 + 0.1f && footPos.z >= r.z1 - 0.05f) {
             float sy = r.HeightAt(footPos.z);
@@ -1582,7 +1677,66 @@ void Player::UpdateGameplayTriggers(Level& lv, float dt) {
     if (!finished && pos.z < lv.finishZ && std::abs(pos.x) < 9.0f && pos.y > lv.finishGroundY - 4.0f && pos.y < lv.finishGroundY + 25.0f) {
         finished = true;
         charging = false;
+        gliderActive = false; gliderLatch = false;
         events.push_back({EV_WIN, pos, 0.0f});
+    }
+
+    // ---- v3.2 New mechanics triggers: boost pads, shield pickups, glider pickups, crumble platforms ----
+    {
+        float wbT = pos.y - WHEEL_R;
+        for (auto& o : lv.obstacles) {
+            if (o.type != OB_BOOST_PAD && o.type != OB_SHIELD_PICKUP && o.type != OB_GLIDER_PICKUP) continue;
+            if (std::abs(o.z - pos.z) > 5.0f || std::abs(o.x - pos.x) > 5.5f) continue;
+            if (o.type == OB_BOOST_PAD) {
+                if (o.extra <= 0.0f && boostPadGrace <= 0.0f && std::abs(pos.x - o.x) < o.w * 0.5f + WHEEL_R * 0.45f &&
+                    std::abs(pos.z - o.z) < o.d * 0.5f + WHEEL_R * 0.45f &&
+                    wbT >= o.y - 0.35f && wbT <= o.y + 0.55f) {
+                    o.extra = 0.30f;
+                    Vector3 fwd = {-std::sin(heading), 0, -std::cos(heading)};
+                    float curSpd = std::hypot(vel.x, vel.z);
+                    float boostSpd = std::max(16.8f, std::min(curSpd + 4.5f, 21.0f));
+                    vel.x = Lerpf(vel.x, fwd.x * boostSpd, 0.88f);
+                    vel.z = Lerpf(vel.z, fwd.z * boostSpd, 0.88f);
+                    vel.y = std::max(vel.y, 2.4f);
+                    onGround = false;
+                    airDashAvailable = true;
+                    dashCooldown = std::min(dashCooldown, 0.12f);
+                    boostFlash = 1.0f;
+                    lastBoostTime = curWorldTime;
+                    gliderLatch = false;
+                    sSquash.v += 6.0f;
+                    events.push_back({EV_BOOST_PAD, pos, boostSpd});
+                }
+            } else if (o.extra <= 0.0f) {
+                Vector3 pc = {o.x, o.y + 1.0f, o.z};
+                if (Vector3Distance(pos, pc) < 1.65f) {
+                    if (o.type == OB_SHIELD_PICKUP) {
+                        if (shieldCharges < 2) {
+                            shieldCharges++;
+                            o.extra = 14.0f;
+                            events.push_back({EV_SHIELD_PICKUP, pc, (float)shieldCharges});
+                        }
+                    } else {
+                        hasGlider = true;
+                        gliderFuel = 100.0f;
+                        o.extra = 16.0f;
+                        events.push_back({EV_GLIDER_PICKUP, pc, gliderFuel});
+                    }
+                }
+            }
+        }
+        // Start crumble countdown on cracked platforms currently under the wheel
+        if (onGround) {
+            const float ebTol = WHEEL_R * 0.46f;
+            for (auto& p : lv.platforms) {
+                if (p.surfType != 2 || p.crumbleTimer >= 0.0f || p.respawnTimer > 0.0f) continue;
+                if (std::abs(pos.x - p.x) < p.w * 0.5f + ebTol &&
+                    std::abs(pos.z - p.z) < p.d * 0.5f + ebTol &&
+                    std::abs((pos.y - WHEEL_R) - p.top) < 0.15f) {
+                    p.crumbleTimer = 0.0f;
+                }
+            }
+        }
     }
 }
 
@@ -1792,6 +1946,7 @@ float Player::GetTailWheelMinClearance() const {
 }
 
 void Player::UpdateVisuals(const Level& lv, float dt, float alpha) {
+    gliderAnimW = ExpDampf(gliderAnimW, gliderActive ? 1.0f : 0.0f, 13.0f, dt);
     float fdt = Clampf(dt, 0.0f, 0.05f);
     alpha = Clampf(alpha, 0.0f, 1.0f);
     breathTime += fdt;
@@ -2175,6 +2330,7 @@ void Player::StepVerletSubstep(const Level& lv, const Matrix& mRoot, const Matri
             // Floor / platform top non-penetration (only when near deck surface, not flying high above lower platforms)
             float deckY = -1e9f;
             for (auto& pf : lv.platforms) {
+                if (!pf.IsSolid()) continue;
                 if (p.x >= pf.x - pf.w * 0.5f && p.x <= pf.x + pf.w * 0.5f && p.z >= pf.z - pf.d * 0.5f && p.z <= pf.z + pf.d * 0.5f) {
                     if (pf.top <= p.y + 0.35f) deckY = std::max(deckY, pf.top);
                 }
@@ -2349,4 +2505,37 @@ void Player::Draw(MaterialLib& ml, bool shadowPass) {
     tailP.wrap = 0.45f;
     ml.DrawMeshP(tailMesh, M_SMOOTH, I, tailP);
     rlEnableBackfaceCulling();
+
+    // Soft additive-free translucent bubble shield around mouse + wheel
+    if (shieldCharges > 0) {
+        float pulse = 1.0f + 0.04f * std::sin(curWorldTime * 5.2f);
+        float r = 1.30f * pulse;
+        Matrix bx = Xf({renderWheelPos.x, renderWheelPos.y + 0.62f, renderWheelPos.z}, {0, curWorldTime * 0.6f, 0}, {r * 2.0f, r * 2.0f, r * 2.0f});
+        DrawParams bp = DrawParams::Smooth(CColor(110, 232, 255), 0.2f, 90.0f);
+        bp.emissive = 0.85f; bp.alpha = (shieldCharges >= 2) ? 0.30f : 0.21f;
+        BeginBlendMode(BLEND_ALPHA);
+        rlDisableDepthMask();
+        rlDisableBackfaceCulling();
+        ml.DrawMeshP(shieldBubbleMesh, M_SMOOTH, bx, bp);
+        rlEnableBackfaceCulling();
+        rlEnableDepthMask();
+        EndBlendMode();
+    }
+
+    // Hang-glider wings above shoulders (smooth unfold weight so zero snapping)
+    if (gliderAnimW > 0.015f) {
+        float w = Clampf(gliderAnimW, 0.0f, 1.0f);
+        Matrix root = MatMulSeq(MatrixScale(0.15f + 0.85f * w, 0.3f + 0.7f * w, 0.3f + 0.7f * w),
+                                MatMulSeq(MatrixRotateZ(std::sin(curWorldTime * 6.0f) * 0.04f * w),
+                                          MatMulSeq(MatrixTranslate(0, 0.78f, 0.02f), pm.body)));
+        DrawParams wp = DrawParams::Tex(0.25f, 40.0f);
+        rlDisableBackfaceCulling();
+        ml.DrawMeshesP(gliderWingParts[0], M_PAINT, root, wp);
+        ml.DrawMeshesP(gliderWingParts[1], M_DARKWOOD, root, DrawParams::Tex(0.2f, 20.0f));
+        rlEnableBackfaceCulling();
+    }
+}
+
+void Player::DrawGearAttachments(MaterialLib& ml) {
+    (void)ml;
 }

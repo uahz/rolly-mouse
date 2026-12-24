@@ -8,6 +8,8 @@
 #include "audio.h"
 #include "ui.h"
 #include "icon_png.h"
+#include "sys_input.h"
+#include "mesh_builder.h"
 
 #include <fstream>
 #include <functional>
@@ -18,6 +20,8 @@
 #include <errno.h>
 #include <vector>
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 #ifdef _WIN32
 extern "C" __declspec(dllimport) unsigned char* __stdcall glGetString(unsigned int name);
 extern "C" __declspec(dllimport) void __stdcall glFinish(void);
@@ -86,6 +90,22 @@ struct App {
     float camYaw = 0.0f;
     float camViewYaw = 0.0f;   // player-controlled camera orbit offset (Left/Right arrows)
     float camViewIdleT = 0.0f; // seconds since camera keys released (auto-recenter delay)
+    float camViewPitch = 0.0f; // player-controlled pitch orbit offset (+ = camera higher, looking down)
+    float camPitchSmooth = 0.0f;
+    bool mouseLookMode = true;  // DEFAULT ON: mouse rotates view; Middle Mouse toggles between mouse-look & free cursor
+    bool cursorCaptured = false;
+    bool headlessNoCursorCapture = false; // selftest: exercise state flags without grabbing OS cursor
+    float escCooldown = 0.0f;
+    float focusGraceT = 0.0f;
+
+    // Standalone mode 4 (Time Attack countdown bank) & mode 5 (Giant Cheese Pursuit)
+    float timeBank = 28.0f;
+    float pursuitX = 0.0f, pursuitZ = 26.0f, pursuitY = 2.5f;
+    float pursuitRoll = 0.0f;      // accumulated forward roll (positive = top of wheel moves toward -Z)
+    float pursuitGrace = 2.6f;
+    float pursuitHitCooldown = 0.0f;
+    float pursuitReelCooldown = 0.0f;
+    int pursuitCatches = 0;
     float camGroundY = 0.0f;
     float camDistMul = 1.0f;
     float camShake = 0.0f;
@@ -138,7 +158,159 @@ struct App {
         gfxReady = false;
     }
 
+    void SyncCursorState() {
+        bool wantPlayMouse = (state == ST_PLAY && mouseLookMode && IsWindowFocused());
+        if (!headlessNoCursorCapture) {
+            if (wantPlayMouse && !cursorCaptured) { DisableCursor(); cursorCaptured = true; }
+            else if (!wantPlayMouse && cursorCaptured) { EnableCursor(); cursorCaptured = false; }
+        }
+        sysin::SetMouseLookActive(wantPlayMouse);
+    }
+
+    void ToggleMouseMode() {
+        mouseLookMode = !mouseLookMode;
+        camViewIdleT = 0.0f;
+        SyncCursorState();
+        if (mouseLookMode) {
+            ui.PushToast(state == ST_PLAY ? "鼠标视角模式：移动鼠标转视角，中键切回自由光标" : "已切换为鼠标视角模式（进入关卡后生效）", CColor(115, 230, 255));
+        } else {
+            ui.PushToast(state == ST_PLAY ? "自由光标模式：光标已释放，中键切回鼠标视角（方向键左右仍可转视角）" : "已切换为自由光标模式（进入关卡后生效）", CColor(255, 222, 120));
+        }
+    }
+
+    void HandleMiddleClickToggleInput() {
+        if (sysin::ConsumeMiddleClickEdge()) ToggleMouseMode();
+    }
+
+    void ApplyMouseLookDelta(float mdx, float mdy) {
+        const float sens = 0.0038f; // rad per pixel
+        camViewYaw -= mdx * sens;   // mouse right (dx>0) -> camYaw decreases -> forward (-sin(camYaw), -cos(camYaw)) turns toward +X (right)
+        camViewPitch += mdy * sens; // mouse down (dy>0)  -> orbit camera higher -> looks down toward mouse/ramp
+        camViewPitch = Clampf(camViewPitch, -0.48f, 0.85f);
+        camViewIdleT = 0.0f;
+    }
+
+    void ResetSpecialRunState() {
+        timeBank = 28.0f;
+        pursuitX = 0.0f;
+        pursuitZ = pl.pos.z + 25.0f;
+        pursuitY = (pl.pos.y - WHEEL_R) + 2.55f;
+        pursuitRoll = 0.0f;
+        pursuitGrace = 2.6f;
+        pursuitHitCooldown = 0.0f;
+        pursuitReelCooldown = 0.0f;
+        pursuitCatches = 0;
+    }
+
+    float PursuitGroundAt(float x, float z) const {
+        float best = -1e9f;
+        for (const auto& p : lv.platforms) {
+            if (!p.IsSolid() || p.surfType == 2) continue;
+            if (x >= p.x - p.w * 0.5f - 0.4f && x <= p.x + p.w * 0.5f + 0.4f &&
+                z >= p.z - p.d * 0.5f - 0.4f && z <= p.z + p.d * 0.5f + 0.4f) {
+                best = std::max(best, p.top);
+            }
+        }
+        if (best < -1e8f) {
+            for (const auto& r : lv.ramps) {
+                if (x >= r.x - r.w * 0.5f && x <= r.x + r.w * 0.5f && z <= r.z0 && z >= r.z1) {
+                    best = std::max(best, r.HeightAt(z));
+                }
+            }
+        }
+        return (best > -1e8f) ? best : (pl.pos.y - WHEEL_R);
+    }
+
+    void UpdatePursuit(float dt) {
+        if (lv.IsCampaign() || lv.mode != 5 || state != ST_PLAY) return;
+        const float pr = 2.55f; // giant cheese wheel radius (5.1m diameter!)
+        pursuitGrace = std::max(0.0f, pursuitGrace - dt);
+        pursuitHitCooldown = std::max(0.0f, pursuitHitCooldown - dt);
+        pursuitReelCooldown = std::max(0.0f, pursuitReelCooldown - dt);
+
+        float gap = pursuitZ - pl.pos.z; // positive = chaser is behind player (larger z)
+        if (gap < -8.0f) {
+            // Safety: if chaser ever ended up ahead of player (teleport etc.), place it back behind
+            pursuitZ = pl.pos.z + 34.0f;
+            pursuitX = Clampf(pl.pos.x, -6.0f, 6.0f);
+            pursuitGrace = std::max(pursuitGrace, 1.5f);
+            gap = pursuitZ - pl.pos.z;
+        } else if (gap > 118.0f && pursuitReelCooldown <= 0.0f) {
+            // Keep pursuit tense even when player glides far ahead
+            pursuitZ = pl.pos.z + 56.0f;
+            pursuitReelCooldown = 9.0f;
+            pursuitGrace = std::max(pursuitGrace, 1.0f);
+            ui.PushToast("巨轮从后方加速逼近了，千万别停下！", CColor(255, 175, 95));
+            gap = pursuitZ - pl.pos.z;
+        }
+
+        float spd = 9.8f + std::min(5.8f, runTime * 0.08f); // ramps from 9.8 -> 15.6 m/s
+        if (pursuitGrace > 0.0f) spd *= 0.35f;
+        if (gap > 44.0f) spd *= 1.0f + std::min(0.95f, (gap - 44.0f) * 0.025f);
+        if (pursuitHitCooldown > 0.0f) spd *= 0.45f;
+
+        pursuitZ -= spd * dt;
+        pursuitRoll += spd * dt / pr;
+
+        float px = (pl.state == Player::FOOT) ? pl.footPos.x : pl.pos.x;
+        float tx = Clampf(px, -7.5f, 7.5f);
+        float dxMax = 5.4f * dt;
+        pursuitX += Clampf(tx - pursuitX, -dxMax, dxMax);
+        float gt = PursuitGroundAt(pursuitX, pursuitZ);
+        pursuitY = ExpDampf(pursuitY, gt + pr, 10.0f, dt);
+
+        // Collision check with giant rolling wheel
+        Vector3 refP = (pl.state == Player::FOOT) ? pl.footPos : pl.pos;
+        float footY = (pl.state == Player::FOOT) ? pl.footPos.y : (pl.pos.y - WHEEL_R);
+        float distXZ = std::hypot(refP.x - pursuitX, refP.z - pursuitZ);
+        if (pursuitHitCooldown <= 0.0f && distXZ < (pr + 0.58f) &&
+            footY >= (pursuitY - pr) - 1.4f && footY <= pursuitY + pr * 0.9f) {
+            pursuitCatches++;
+            camShake = 1.0f;
+            audio.PlayFall();
+            SpawnBurst(refP, CColor(255, 115, 60), 30, 5.5f, true, 0.10f);
+            if (pl.state == Player::RIDE) {
+                pl.vel.z = std::min(pl.vel.z, -7.5f); // knock forward away from chaser, not backward into it
+                pl.StartFallOff(lv, {0.0f, 0.0f, -1.0f}, 12.0f);
+                if (pl.state == Player::RIDE) {
+                    ui.PushToast("泡泡护盾挡下了巨轮碾压！快加速甩开它", CColor(125, 235, 255));
+                    pursuitZ += 7.0f;
+                    pursuitHitCooldown = 1.4f;
+                } else {
+                    pl.footVel = {Clampf(pl.footPos.x - pursuitX, -4.0f, 4.0f) * 0.8f, 7.0f, -12.5f};
+                    ui.PushToast("被巨型芝士轮撞飞了！快按 E 或靠近奶酪轮爬回去", CColor(255, 165, 110));
+                    pursuitZ += 14.0f;
+                    pursuitHitCooldown = 2.4f;
+                    pursuitGrace = std::max(pursuitGrace, 1.2f);
+                }
+            } else {
+                pl.footVel = {Clampf(pl.footPos.x - pursuitX, -4.0f, 4.0f), 7.5f, -12.5f};
+                ui.PushToast("巨轮追上来了！快跳回奶酪轮（按 E）继续逃！", CColor(255, 165, 110));
+                pursuitZ += 13.0f;
+                pursuitHitCooldown = 2.4f;
+                pursuitGrace = std::max(pursuitGrace, 1.2f);
+            }
+        }
+    }
+
+    void DrawPursuitWheel(MaterialLib& mlRef, bool shadowPass) {
+        if (lv.IsCampaign() || lv.mode != 5) return;
+        if (lv.rollCheeseParts[0].empty() || lv.rollCheeseParts[1].empty() || lv.rollCheeseParts[2].empty()) return;
+        const float pr = 2.55f;
+        Matrix xf = Xf({pursuitX, pursuitY, pursuitZ}, {-pursuitRoll, 0.0f, 0.0f}, {pr, pr, pr});
+        if (shadowPass) {
+            mlRef.DrawMeshShadow(lv.rollCheeseParts[0][0], xf);
+            mlRef.DrawMeshShadow(lv.rollCheeseParts[1][0], xf);
+            mlRef.DrawMeshShadow(lv.rollCheeseParts[2][0], xf);
+        } else {
+            mlRef.DrawMeshP(lv.rollCheeseParts[0][0], M_CHEESE_FACE, xf, DrawParams::Tex(0.38f, 44.0f));
+            mlRef.DrawMeshP(lv.rollCheeseParts[1][0], M_CHEESE_BAND, xf, DrawParams::Tex(0.5f, 60.0f));
+            mlRef.DrawMeshP(lv.rollCheeseParts[2][0], M_RIND, xf, DrawParams::Tex(0.4f, 42.0f));
+        }
+    }
+
     void RebuildLevel(int m) {
+        m = std::max(0, std::min(STANDALONE_MODE_COUNT - 1, m));
         lv.Unload();
         lv.Build(m);
         lv.curTime = 0.0f;
@@ -146,7 +318,8 @@ struct App {
     }
 
     void StartMode(int m, int cp = 0) {
-        if (lv.mode != m || lv.staticChunks.empty()) RebuildLevel(m);
+        m = std::max(0, std::min(STANDALONE_MODE_COUNT - 1, m));
+        if (lv.mode != m || lv.IsCampaign() || lv.staticChunks.empty()) RebuildLevel(m);
         else { lv.ResetCollectibles(); lv.curTime = 0.0f; }
         pl.ResetForLevel(lv, cp);
         pl.assistStability = save.assistStability;
@@ -166,7 +339,10 @@ struct App {
         winSel = 0;
         pauseSel = 0;
         state = ST_PLAY;
+        escCooldown = 0.20f;
+        ResetSpecialRunState();
         SnapCameraNow();
+        SyncCursorState();
     }
 
     void RebuildCampaignLevel(int w, int s) {
@@ -177,7 +353,7 @@ struct App {
     }
 
     void StartCampaignLevel(int w, int s) {
-        w = std::max(0, std::min(3, w));
+        w = std::max(0, std::min(CAMPAIGN_WORLD_COUNT - 1, w));
         s = std::max(0, std::min(3, s));
         if (!lv.IsCampaign() || lv.campaignWorld != w || lv.campaignSub != s || lv.staticChunks.empty()) RebuildCampaignLevel(w, s);
         else { lv.ResetCollectibles(); lv.curTime = 0.0f; }
@@ -202,7 +378,10 @@ struct App {
         winSel = 0;
         pauseSel = 0;
         state = ST_PLAY;
+        escCooldown = 0.20f;
+        ResetSpecialRunState();
         SnapCameraNow();
+        SyncCursorState();
     }
 
     void OpenCampaignSelect() {
@@ -222,6 +401,7 @@ struct App {
         audio.UpdateRolling(false, 0.0f, false);
         state = ST_CAMP;
         menuTime = 0.0f;
+        SyncCursorState();
     }
 
     void UpdateCampaignPreviewCam(float t) {
@@ -250,6 +430,8 @@ struct App {
         state = ST_MENU;
         menuTime = 0.0f;
         spaceDownPrev = false;
+        lv.mechEvents.clear();
+        SyncCursorState();
     }
 
     Vector3 ComputeChasePosTarget(Camera3D& cOut, Vector3 focusPos, float heading, float hSpeed) {
@@ -277,6 +459,15 @@ struct App {
             camPos.x += std::sin(tt * 53.0f) * s;
             camPos.y += std::cos(tt * 47.0f) * s;
         }
+        if (std::abs(camPitchSmooth) > 0.0005f) {
+            Vector3 tgtV = {targetLookX, targetLookY, targetLookZ};
+            Vector3 off = Vector3Subtract(camPos, tgtV);
+            // Right-hand rotation around +X by -camPitchSmooth: positive camViewPitch (mouse pulled down) raises camera -> looks down
+            off = Vector3RotateByAxisAngle(off, {1.0f, 0.0f, 0.0f}, -camPitchSmooth);
+            camPos = Vector3Add(tgtV, off);
+            float minCamY = camGroundY + 0.95f;
+            if (camPos.y < minCamY) camPos.y = minCamY;
+        }
         cOut.position = camPos;
         cOut.target = {targetLookX, targetLookY, targetLookZ};
         cOut.up = {0, 1, 0};
@@ -287,7 +478,7 @@ struct App {
     }
 
     void SnapCameraNow() {
-        camViewYaw = 0.0f; camViewIdleT = 0.0f;
+        camViewYaw = 0.0f; camViewIdleT = 0.0f; camViewPitch = 0.0f; camPitchSmooth = 0.0f;
         float h = (pl.state == Player::FOOT) ? pl.renderFootHeading : pl.renderHeading;
         camYaw = h;
         camGroundY = (pl.state == Player::FOOT) ? pl.footPos.y : (pl.renderWheelPos.y - WHEEL_R);
@@ -296,32 +487,47 @@ struct App {
 
     void UpdateChaseCam(float dt) {
         float targetH = (pl.state == Player::FOOT) ? pl.renderFootHeading : pl.renderHeading;
-        // Dedicated camera-view controls: Left/Right arrows orbit the camera view only (never change mouse heading)
         float camRot = 0.0f;
+        bool mouseMovedNow = false;
         if (state == ST_PLAY) {
-            camRot = (IsKeyDown(KEY_RIGHT) ? 1.0f : 0.0f) - (IsKeyDown(KEY_LEFT) ? 1.0f : 0.0f);
-            if (IsKeyPressed(KEY_V)) { camViewYaw = 0.0f; camViewIdleT = 0.0f; }
+            // Left arrow orbits view left, Right arrow orbits view right (matches mouse movement direction)
+            camRot = (IsKeyDown(KEY_LEFT) ? 1.0f : 0.0f) - (IsKeyDown(KEY_RIGHT) ? 1.0f : 0.0f);
+            if (IsKeyPressed(KEY_V)) { camViewYaw = 0.0f; camViewPitch = 0.0f; camViewIdleT = 0.0f; }
+            if (mouseLookMode && IsWindowFocused() && (cursorCaptured || headlessNoCursorCapture)) {
+                float mdx = 0.0f, mdy = 0.0f;
+                sysin::GetMouseDeltaConsume(mdx, mdy);
+                if (mdx != 0.0f || mdy != 0.0f) {
+                    ApplyMouseLookDelta(mdx, mdy);
+                    mouseMovedNow = true;
+                }
+            }
         }
         if (camRot != 0.0f) {
             camViewYaw += camRot * 2.6f * dt;
             camViewIdleT = 0.0f;
-        } else {
+        } else if (!mouseMovedNow) {
             camViewIdleT += dt;
-            if (camViewIdleT > 0.80f) camViewYaw = ExpDampf(camViewYaw, 0.0f, 6.0f, dt); // ease back behind mouse after 0.8s
+        }
+        // Gentle auto-recenter: only while actually driving forward and mouse untouched for 3.2s
+        if (camViewIdleT > 3.2f && state == ST_PLAY) {
+            float hSpdNow = std::hypot(pl.vel.x, pl.vel.z);
+            if (hSpdNow > 1.2f) camViewYaw = ExpDampf(camViewYaw, 0.0f, 1.25f, dt);
+            camViewPitch = ExpDampf(camViewPitch, 0.0f, 0.85f, dt);
         }
         camViewYaw = WrapAngle(camViewYaw);
-        camYaw = DampAngle(camYaw, targetH + camViewYaw, 4.2f, dt);
+        camPitchSmooth = ExpDampf(camPitchSmooth, camViewPitch, 18.0f, dt);
+        float yawLam = (state == ST_PLAY && mouseLookMode) ? 16.0f : 7.0f;
+        camYaw = DampAngle(camYaw, targetH + camViewYaw, yawLam, dt);
         float groundRef = (pl.state == Player::FOOT) ? pl.footPos.y : (pl.renderWheelPos.y - WHEEL_R);
-        // Smooth vertical follow, allowing modest climb on ramps without lagging behind platforms
         float targetGround = Clampf(groundRef, camGroundY - 2.6f, camGroundY + 2.2f);
         camGroundY = ExpDampf(camGroundY, targetGround, 5.2f, dt);
         float hSpeed = std::hypot(pl.vel.x, pl.vel.z);
         Camera3D desired = cam;
         ComputeChasePosTarget(desired, pl.renderWheelPos, camYaw, hSpeed);
-        float lam = (camInitBlend < 1.0f) ? 6.0f : 16.0f;
+        float lam = (camInitBlend < 1.0f) ? 6.0f : ((state == ST_PLAY && mouseLookMode) ? 24.0f : 16.0f);
         camInitBlend = std::min(1.0f, camInitBlend + dt * 2.0f);
         cam.position = V3Lerp(cam.position, desired.position, 1.0f - std::exp(-lam * dt));
-        cam.target = V3Lerp(cam.target, desired.target, 1.0f - std::exp(-14.0f * dt));
+        cam.target = V3Lerp(cam.target, desired.target, 1.0f - std::exp(-(state == ST_PLAY && mouseLookMode ? 22.0f : 14.0f) * dt));
         cam.fovy = desired.fovy;
         cam.up = {0, 1, 0};
         cam.projection = CAMERA_PERSPECTIVE;
@@ -409,15 +615,43 @@ struct App {
                 case EV_STAR:
                     audio.PlayStar();
                     SpawnBurst(e.pos, CColor(255, 220, 70), 18, 4.0f, true, 0.075f);
+                    if (!lv.IsCampaign() && lv.mode == 4) timeBank = std::min(40.0f, timeBank + 0.6f);
                     break;
                 case EV_RING:
                     audio.PlayRing(pl.ringsPassed);
                     SpawnBurst(e.pos, CColor(255, 230, 120), 24, 5.0f, true, 0.08f);
+                    if (!lv.IsCampaign() && lv.mode == 4) timeBank = std::min(40.0f, timeBank + 2.5f);
                     break;
                 case EV_CHECKPOINT:
                     audio.PlayCheck();
                     SpawnBurst(e.pos, CColor(120, 226, 255), 20, 4.0f, true, 0.075f);
-                    ui.PushToast("检查点已激活", CColor(140, 232, 255));
+                    if (!lv.IsCampaign() && lv.mode == 4) {
+                        timeBank = std::min(40.0f, timeBank + 5.0f);
+                        ui.PushToast("检查点已激活：秒表 +5.0 秒！", CColor(120, 236, 255));
+                    } else {
+                        ui.PushToast("检查点已激活", CColor(140, 232, 255));
+                    }
+                    break;
+                case EV_SHIELD_PICKUP:
+                    audio.PlayStar();
+                    SpawnBurst(e.pos, CColor(110, 225, 255), 22, 4.2f, true, 0.08f);
+                    ui.PushToast(e.value >= 2.0f ? "泡泡护盾已满（2 层）！可抵挡硬撞击与坠落" : "获得泡泡护盾！可抵挡一次硬撞击或坠落", CColor(130, 232, 255));
+                    break;
+                case EV_SHIELD_ABSORB:
+                    audio.PlayBounce();
+                    camShake = std::max(camShake, 0.65f);
+                    SpawnBurst(e.pos, CColor(110, 235, 255), 34, 5.5f, true, 0.10f);
+                    ui.PushToast(e.value > 0.5f ? ("护盾抵挡了撞击！剩余 " + std::to_string((int)e.value) + " 层") : "护盾抵挡了致命一击！（护盾已消耗）", CColor(140, 240, 255));
+                    break;
+                case EV_GLIDER_PICKUP:
+                    audio.PlayRing(3);
+                    SpawnBurst(e.pos, CColor(255, 240, 200), 26, 4.8f, true, 0.08f);
+                    ui.PushToast("滑翔翼已装备！起跳后在空中按住空格展开滑翔", CColor(255, 236, 170));
+                    break;
+                case EV_BOOST_PAD:
+                    audio.PlayDash();
+                    camShake = std::max(camShake, 0.28f);
+                    SpawnBurst(e.pos, CColor(80, 230, 255), 20, 4.5f, true, 0.07f);
                     break;
                 case EV_BOUNCE_PAD:
                     audio.PlayBounce();
@@ -431,6 +665,12 @@ struct App {
                 case EV_RESPAWN:
                     audio.PlayRespawn();
                     camInitBlend = 0.0f;
+                    if (!lv.IsCampaign() && lv.mode == 5) {
+                        pursuitZ = std::max(pursuitZ, pl.pos.z + 32.0f);
+                        pursuitX = Clampf(pl.pos.x, -6.0f, 6.0f);
+                        pursuitGrace = std::max(pursuitGrace, 1.8f);
+                        pursuitHitCooldown = std::max(pursuitHitCooldown, 1.5f);
+                    }
                     break;
                 case EV_WIN: {
                     audio.PlayWin();
@@ -443,16 +683,18 @@ struct App {
                         const auto& def = CAMPAIGN_SUBS[w][s];
                         float rt = runTime;
                         int earned = 1 + (rt <= def.goldTime ? 1 : 0) + (pl.starsCollected >= def.starGoal ? 1 : 0);
-                        float& bt = save.campBestTime[idx];
+                        float& bt = save.CampBestTimeRef(idx);
                         newRecord = (bt <= 0.0f || rt < bt);
                         if (bt <= 0.0f || rt < bt) bt = rt;
-                        if (pl.starsCollected > save.campBestCollect[idx]) save.campBestCollect[idx] = pl.starsCollected;
-                        if (earned > save.campStars[idx]) save.campStars[idx] = earned;
+                        int& bcRef = save.CampBestCollectRef(idx);
+                        if (pl.starsCollected > bcRef) bcRef = pl.starsCollected;
+                        int& csRef = save.CampStarRef(idx);
+                        if (earned > csRef) csRef = earned;
 
                         unsigned int oldMask = save.campUnlocked;
                         save.campUnlocked |= (1u << idx);
                         save.campUnlocked |= 1u;
-                        int nextIdx = (s < 3) ? (idx + 1) : (w < 3 ? (w + 1) * 4 : -1);
+                        int nextIdx = (s < 3) ? (idx + 1) : (w < CAMPAIGN_WORLD_COUNT - 1 ? (w + 1) * 4 : -1);
                         if (nextIdx >= 0) save.campUnlocked |= (1u << nextIdx);
 
                         campUnlockMsg.clear();
@@ -460,14 +702,14 @@ struct App {
                         if (nextIdx >= 0 && (newBits & (1u << nextIdx))) {
                             int nw = nextIdx / 4, ns = nextIdx % 4;
                             char um[192];
-                            if (s == 3 && nw < 4) {
+                            if (s == 3 && nw < CAMPAIGN_WORLD_COUNT) {
                                 std::snprintf(um, sizeof(um), "解锁新章：第%d章 %s（%d-1 已可挑战）", nw + 1, CAMPAIGN_WORLDS[nw].name, nw + 1);
                             } else {
                                 std::snprintf(um, sizeof(um), "解锁新小关：%d-%d %s", nw + 1, ns + 1, CAMPAIGN_SUBS[nw][ns].name);
                             }
                             campUnlockMsg = um;
-                        } else if (w == 3 && s == 3) {
-                            campUnlockMsg = "恭喜登顶！你已通关全部 4 章 16 个小关卡！";
+                        } else if (w == CAMPAIGN_WORLD_COUNT - 1 && s == 3) {
+                            campUnlockMsg = "恭喜加冕奶酪王！你已通关全部 8 章 32 个小关卡（共 96 星）！";
                         }
                         save.SaveToDisk();
                         state = ST_WIN;
@@ -475,10 +717,13 @@ struct App {
                     }
                     int m = lv.mode;
                     float rt = runTime;
-                    newRecord = (save.bestTime[m] < 0.0f || rt < save.bestTime[m]);
-                    if (save.bestTime[m] < 0.0f || rt < save.bestTime[m]) save.bestTime[m] = rt;
-                    if (pl.starsCollected > save.bestStars[m]) save.bestStars[m] = pl.starsCollected;
-                    if (pl.ringsPassed > save.bestRings[m]) save.bestRings[m] = pl.ringsPassed;
+                    float& btm = save.BestTimeRef(m);
+                    int& bst = save.BestStarsRef(m);
+                    int& brg = save.BestRingsRef(m);
+                    newRecord = (btm < 0.0f || rt < btm);
+                    if (btm < 0.0f || rt < btm) btm = rt;
+                    if (pl.starsCollected > bst) bst = pl.starsCollected;
+                    if (pl.ringsPassed > brg) brg = pl.ringsPassed;
                     save.SaveToDisk();
                     state = ST_WIN;
                     break;
@@ -486,6 +731,22 @@ struct App {
             }
         }
         pl.events.clear();
+        for (auto& me : lv.mechEvents) {
+            int code = me.first;
+            Vector3 mp = me.second;
+            if (code == 1) { // crumble platform shattered
+                audio.PlayWood(11.0f);
+                camShake = std::max(camShake, 0.32f);
+                SpawnBurst(mp, CColor(208, 92, 52), 26, 4.8f, false, 0.09f);
+                SpawnBurst(mp, CColor(245, 170, 70), 12, 3.5f, true, 0.06f);
+            } else if (code == 2) { // crumble platform rebuilt
+                audio.PlayCheck();
+                SpawnBurst(mp, CColor(140, 220, 255), 12, 2.8f, true, 0.06f);
+            } else if (code == 3) { // shake warning started
+                if (std::abs(mp.z - pl.pos.z) < 26.0f) SpawnBurst(mp, CColor(235, 150, 90), 7, 1.8f, false, 0.05f);
+            }
+        }
+        lv.mechEvents.clear();
     }
 
     void DrawParticles(MaterialLib& mlRef) {
@@ -544,6 +805,7 @@ struct App {
             }
             lv.DrawDynamicProps(ml, shCenter, lv.curTime, true, useCam);
             pl.Draw(ml, true);
+            DrawPursuitWheel(ml, true);
             EndMode3D();
             ml.UseMainFrustum();
             EndTextureMode();
@@ -570,6 +832,7 @@ struct App {
         lv.DrawStatic(ml, focus);
         lv.DrawDynamicProps(ml, focus, lv.curTime, false, useCam);
         pl.Draw(ml, false);
+        DrawPursuitWheel(ml, false);
         DrawParticles(ml);
         lv.DrawClouds(ml, useCam.position);
         EndMode3D();
@@ -632,7 +895,10 @@ static int RunSelfTest(const std::string& reportPath) {
     log("=== ROLLY MOUSE 原生电脑版 自动化自测报告 ===");
     bool allOk = true;
 
+    sysin::Init(GetWindowHandle());
     App g;
+    g.headlessNoCursorCapture = true;
+    g.mouseLookMode = true;
     // Init minimal physics player
     g.pl.Init();
     g.pl.assistStability = true;
@@ -983,7 +1249,7 @@ static int RunSelfTest(const std::string& reportPath) {
     // (D) Checkpoint validity across all 4 modes
     {
         int totalCp = 0, goodCp = 0;
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < STANDALONE_MODE_COUNT; ++m) {
             g.RebuildLevel(m);
             int n = (int)g.lv.checkpoints.size();
             for (int ci = 0; ci < n; ++ci) {
@@ -1006,7 +1272,7 @@ static int RunSelfTest(const std::string& reportPath) {
                 }
             }
         }
-        log("[4] 四大模式检查点安全性测试:");
+        log("[4] 六大独立模式检查点安全性测试:");
         std::ostringstream d1;
         d1 << "  共检查 " << totalCp << " 个检查点，原地静置 1.5 秒安全无掉落: " << goodCp << "/" << totalCp;
         log(d1.str());
@@ -1015,15 +1281,15 @@ static int RunSelfTest(const std::string& reportPath) {
         if (!passD) allOk = false;
     }
 
-    // (E) World campaign: 4 worlds x 4 sub-levels = 16 standalone sub-levels
+        // (E) World campaign: 8 worlds x 4 sub-levels = 32 standalone sub-levels
     {
-        log("[5] 世界闯关模式（4 大关卡 x 4 小关卡 = 16 小关）完整性与可玩性测试:");
+    log("[5] 世界闯关模式（8 大关卡 x 4 小关卡 = 32 小关）完整性与可玩性测试:");
         int totalCampCp = 0, goodCampCp = 0;
         int structOkCount = 0, profileOkCount = 0, starGoalOkCount = 0;
         int maxObservedGap10 = 0, maxObservedUp100 = 0;
 
-        for (int w = 0; w < 4; ++w) {
-            for (int s = 0; s < 4; ++s) {
+        for (int w = 0; w < CAMPAIGN_WORLD_COUNT; ++w) {
+            for (int s = 0; s < CAMPAIGN_SUBS_PER_WORLD; ++s) {
                 g.RebuildCampaignLevel(w, s);
                 const auto& cd = CAMPAIGN_SUBS[w][s];
                 bool structOk = g.lv.IsCampaign() && g.lv.campaignWorld == w && g.lv.campaignSub == s &&
@@ -1100,8 +1366,8 @@ static int RunSelfTest(const std::string& reportPath) {
                 }
             }
         }
-        log("  汇总: 结构完整 " + std::to_string(structOkCount) + "/16, 几何可跳性 " + std::to_string(profileOkCount) + "/16, 星星目标余量 " + std::to_string(starGoalOkCount) + "/16, 检查点静置安全 " + std::to_string(goodCampCp) + "/" + std::to_string(totalCampCp));
-        log("  全16关最大缝隙 " + std::to_string(maxObservedGap10 / 10.0f) + "m (阈值8.5m), 最大单次抬升 " + std::to_string(maxObservedUp100 / 100.0f) + "m (阈值2.3m)");
+        log("  汇总: 结构完整 " + std::to_string(structOkCount) + "/32, 几何可跳性 " + std::to_string(profileOkCount) + "/32, 星星目标余量 " + std::to_string(starGoalOkCount) + "/32, 检查点静置安全 " + std::to_string(goodCampCp) + "/" + std::to_string(totalCampCp));
+        log("  全32关最大缝隙 " + std::to_string(maxObservedGap10 / 10.0f) + "m (阈值8.5m), 最大单次抬升 " + std::to_string(maxObservedUp100 / 100.0f) + "m (阈值2.3m)");
 
         // Sequential unlock & win pipeline test (using isolated temp save directory)
         SaveData backupSave = g.save;
@@ -1122,7 +1388,7 @@ static int RunSelfTest(const std::string& reportPath) {
         setenv("HOME", tmpRoot.c_str(), 1);
 #endif
         g.save = SaveData{}; // fresh save: only 1-1 unlocked
-        bool freshOk = g.save.IsCampUnlocked(0, 0) && !g.save.IsCampUnlocked(0, 1) && !g.save.IsCampUnlocked(1, 0);
+        bool freshOk = g.save.IsCampUnlocked(0, 0) && !g.save.IsCampUnlocked(0, 1) && !g.save.IsCampUnlocked(1, 0) && !g.save.IsCampUnlocked(7, 3);
 
         g.RebuildCampaignLevel(0, 0);
         g.pl.ResetForLevel(g.lv, 0);
@@ -1139,23 +1405,37 @@ static int RunSelfTest(const std::string& reportPath) {
         }
         bool winSaveOk = (winFired && g.state == ST_WIN &&
                           g.save.IsCampUnlocked(0, 1) && !g.save.IsCampUnlocked(0, 2) &&
-                          g.save.campBestTime[0] > 0.0f && g.save.campBestTime[0] <= 20.0f);
-        // Reload from disk to verify persistence format
+                          g.save.CampBestTimeRef(0) > 0.0f && g.save.CampBestTimeRef(0) <= 20.0f);
         SaveData reloaded = SaveData::LoadFromDisk();
-        bool persistOk = (reloaded.campBestTime[0] > 0.0f && reloaded.IsCampUnlocked(0, 1) && !reloaded.IsCampUnlocked(0, 2));
+        bool persistOk = (reloaded.CampBestTimeRef(0) > 0.0f && reloaded.IsCampUnlocked(0, 1) && !reloaded.IsCampUnlocked(0, 2));
 
-        // Clearing 4-4 (last sub-level of final world) must not overflow or crash
+        // Clearing 4-4 (last sub-level of chapter 4) must unlock 5-1 (new chapter 5)!
         g.RebuildCampaignLevel(3, 3);
         g.pl.ResetForLevel(g.lv, 0);
         g.state = ST_PLAY;
-        g.runTime = 39.2f;
+        g.runTime = 38.5f;
         g.pl.pos = {0.0f, g.lv.finishGroundY + WHEEL_R, g.lv.finishZ + 1.5f};
         g.pl.vel = {0, 0, -12.0f};
         for (int k = 0; k < 120 && g.state == ST_PLAY; ++k) { AdvancePhysicsSubstep(g, PlayerInput{}); g.HandleEvents(); }
-        bool lastLevelOk = (g.state == ST_WIN && g.save.campBestTime[15] > 0.0f);
+        bool chap4To5Ok = (g.state == ST_WIN && g.save.CampBestTimeRef(15) > 0.0f && g.save.IsCampUnlocked(4, 0));
 
-        bool passUnlock = (freshOk && winSaveOk && persistOk && lastLevelOk);
-        log("  解锁与存档流水线: 初始仅1-1解锁=" + std::to_string((int)freshOk) + " 通关1-1仅解锁1-2=" + std::to_string((int)winSaveOk) + " 磁盘持久化=" + std::to_string((int)persistOk) + " 4-4终章结算无越界=" + std::to_string((int)lastLevelOk));
+        // Clearing 8-4 (final sub-level of chapter 8) must write slot 31 (Ext array) without overflow and persist
+        g.RebuildCampaignLevel(CAMPAIGN_WORLD_COUNT - 1, 3);
+        g.pl.ResetForLevel(g.lv, 0);
+        g.state = ST_PLAY;
+        g.runTime = 52.4f;
+        g.pl.starsCollected = CAMPAIGN_SUBS[7][3].starGoal + 2;
+        g.pl.pos = {0.0f, g.lv.finishGroundY + WHEEL_R, g.lv.finishZ + 1.5f};
+        g.pl.vel = {0, 0, -12.0f};
+        for (int k = 0; k < 120 && g.state == ST_PLAY; ++k) { AdvancePhysicsSubstep(g, PlayerInput{}); g.HandleEvents(); }
+        SaveData reloadedFinal = SaveData::LoadFromDisk();
+        bool lastLevelOk = (g.state == ST_WIN && g.save.CampBestTimeRef(31) > 0.0f &&
+                            reloadedFinal.CampBestTimeRef(31) > 52.0f && reloadedFinal.CampBestTimeRef(31) < 53.0f &&
+                            reloadedFinal.CampBestTimeRef(3) >= -1.0f && g.save.IsCampUnlocked(7, 3));
+
+        bool passUnlock = (freshOk && winSaveOk && persistOk && chap4To5Ok && lastLevelOk);
+        log("  解锁与存档流水线: 初始仅1-1解锁=" + std::to_string((int)freshOk) + " 通关1-1仅解锁1-2=" + std::to_string((int)winSaveOk) + " 磁盘持久化=" + std::to_string((int)persistOk) +
+            " 4-4通关解锁5-1=" + std::to_string((int)chap4To5Ok) + " 8-4终章Ext槽位结算与持久化无越界=" + std::to_string((int)lastLevelOk));
         log(passUnlock ? "  => PASS" : "  => FAIL");
         if (!passUnlock) allOk = false;
 
@@ -1168,7 +1448,7 @@ static int RunSelfTest(const std::string& reportPath) {
         g.save = backupSave;
         g.pl.events.clear();
         g.state = ST_MENU;
-        log(std::string("=== 世界闯关16小关测试: ") + ((allOk) ? "ALL PASS" : "检查失败项") + " ===");
+        log(std::string("=== 世界闯关32小关测试: ") + ((allOk) ? "ALL PASS" : "检查失败项") + " ===");
     }
 
     // (F) v3.1 regression suite: frustum math, S pure brake + camera stillness, charge whole-body press-down + anti-clip
@@ -1215,9 +1495,13 @@ static int RunSelfTest(const std::string& reportPath) {
         g.pl.ResetForLevel(g.lv, 0);
         g.state = ST_PLAY;
         g.pl.assistStability = true;
-        g.pl.pos = {4.2f, g.pl.pos.y, g.pl.pos.z}; g.pl.prevPos = g.pl.pos; g.pl.heading = 0.0f; g.pl.prevHeading = 0.0f;
+        // Spawn at the level's official start lane center (guaranteed clear of bollard columns) on platform[0]
+        const Platform& stP = g.lv.platforms[0];
+        g.pl.pos = {g.lv.startPos.x, stP.top + WHEEL_R + 0.01f, g.lv.startPos.z};
+        g.pl.prevPos = g.pl.pos; g.pl.vel = {0, 0, 0}; g.pl.state = Player::RIDE; g.pl.onGround = true; g.pl.groundY = stP.top;
+        g.pl.heading = 0.0f; g.pl.prevHeading = 0.0f; g.pl.charging = false; g.pl.hasPendingJump = false;
         PlayerInput runIn{}; runIn.w = true;
-        for (int i = 0; i < 180; ++i) { // 1.5s accelerate
+        for (int i = 0; i < 110; ++i) { // 0.92s accelerate within clean start stretch
             g.pl.StepPhysics(g.lv, FIXED_DT, runIn);
             g.lv.Update(g.lv.curTime + FIXED_DT, FIXED_DT);
         }
@@ -1225,6 +1509,12 @@ static int RunSelfTest(const std::string& reportPath) {
         g.SnapCameraNow();
         float preBrakeSpeed = std::hypot(g.pl.vel.x, g.pl.vel.z);
         float h0 = g.pl.heading;
+        int evFallOff = 0, evBump = 0; Vector3 lastBumpPos = {0,0,0};
+        for (const auto& em : g.pl.events) {
+            if (em.type == EV_FALL_OFF) { evFallOff++; lastBumpPos = em.pos; }
+            if (em.type == EV_BUMP) { evBump++; lastBumpPos = em.pos; }
+        }
+        g.pl.events.clear();
         float maxHDev = 0.0f, maxCamDrift = 0.0f, minAlongAfterSettle = 0.0f, baseCamYaw = 0.0f;
         PlayerInput brakeIn{}; brakeIn.s = true; brakeIn.sPressed = true;
         for (int f = 0; f < 72; ++f) { // 1.2s hold S (2 physics substeps per visual frame)
@@ -1249,9 +1539,12 @@ static int RunSelfTest(const std::string& reportPath) {
         float resumeSpeed = std::hypot(g.pl.vel.x, g.pl.vel.z);
         std::ostringstream sB;
         sB << std::fixed << std::setprecision(4);
-        sB << "  F2 S 纯刹车：刹车前速度 " << preBrakeSpeed << " m/s，刹停后沿前向速度 " << endAlong
+        sB << "  F2 S 纯刹车：刹车前状态=" << (g.pl.state == Player::RIDE ? "RIDE" : "OTHER") << " 刹车前速度 " << preBrakeSpeed << " m/s，刹停后沿前向速度 " << endAlong
            << " m/s（最小值 " << minAlongAfterSettle << "），航向最大变化 " << maxHDev << " rad（阈值 <0.005），镜头 yaw 漂移 "
            << maxCamDrift << " rad（阈值 <0.01），松 S 按 W 恢复速度 " << resumeSpeed << " m/s";
+        std::ostringstream dbg;
+        dbg << "  F2 起跑净空核验: 加速后位置=(" << g.pl.pos.x << "," << g.pl.pos.y << "," << g.pl.pos.z << ") 刹停前保持骑乘=" << (g.pl.state == Player::RIDE ? "是" : "否") << "，起跑撞击脱轮次数=" << evFallOff << "，擦碰=" << evBump; (void)lastBumpPos;
+        log(dbg.str());
         log(sB.str());
         bool brakeOk = (preBrakeSpeed > 3.5f && std::abs(endAlong) < 0.25f && minAlongAfterSettle > -0.08f &&
                         maxHDev < 0.005f && maxCamDrift < 0.01f && resumeSpeed > 3.0f);
@@ -1337,10 +1630,457 @@ static int RunSelfTest(const std::string& reportPath) {
         if (!passF) allOk = false;
     }
 
+    // (G) v3.2 new features & root-cause fix regression suite
+    {
+        log("[7] v3.2 专项验收（输入法/ESC/鼠标视角与中键锁存 / 斜坡黑洞与黄条几何根治 / 热气球零抽搐 / 新机制物理 / 32关难度曲线 / 存档二进制兼容）:");
+        bool passG = true;
+
+        // 7A. v3.1 -> v3.2 binary save layout & short-file migration
+        {
+            struct V31SavePrefix {
+                float bestTime[4]; int bestStars[4]; int bestRings[4];
+                bool assistStability; int shadowQuality; bool muted; float masterVol; int camStyle;
+                unsigned int campUnlocked; int campStars[16]; float campBestTime[16]; int campBestCollect[16];
+                bool campAllUnlocked; bool showFps; int graphicsQuality;
+            };
+            bool layoutOk = (offsetof(SaveData, campStarsExt) == sizeof(V31SavePrefix)) &&
+                            (offsetof(SaveData, graphicsQuality) == offsetof(V31SavePrefix, graphicsQuality)) &&
+                            (offsetof(SaveData, campBestTime) == offsetof(V31SavePrefix, campBestTime)) &&
+                            (offsetof(SaveData, bestTime) == offsetof(V31SavePrefix, bestTime));
+
+            SaveData bakSave = g.save;
+            std::string tmpRoot2;
+#ifdef _WIN32
+            tmpRoot2 = "C:\\Windows\\Temp\\rolly_v32_save_test";
+            const char* envRaw2 = std::getenv("APPDATA");
+            std::string oldEnv2 = envRaw2 ? envRaw2 : "";
+            bool hadEnv2 = (envRaw2 != nullptr);
+            _putenv(("APPDATA=" + tmpRoot2).c_str());
+#else
+            tmpRoot2 = "/tmp/rolly_v32_save_test";
+            const char* envRaw2 = std::getenv("HOME");
+            std::string oldEnv2 = envRaw2 ? envRaw2 : "";
+            bool hadEnv2 = (envRaw2 != nullptr);
+            setenv("HOME", tmpRoot2.c_str(), 1);
+#endif
+            MakeDirs(tmpRoot2 + "/.config/rollymouse");
+            SaveData v31obj; // use raw mirror struct for exact byte prefix
+            (void)v31obj;
+            V31SavePrefix oldBin{};
+            oldBin.bestTime[0] = 24.5f; oldBin.bestTime[2] = 33.25f;
+            oldBin.assistStability = false; oldBin.shadowQuality = 0; oldBin.muted = true; oldBin.masterVol = 0.55f;
+            oldBin.campUnlocked = 0x7u; oldBin.campStars[3] = 2; oldBin.campBestTime[3] = 28.75f; oldBin.graphicsQuality = 1; oldBin.showFps = false;
+            std::string sp;
+#ifdef _WIN32
+            sp = tmpRoot2 + "\\RollyMouse\\save.dat";
+            MakeDirs(tmpRoot2 + "\\RollyMouse");
+#else
+            sp = tmpRoot2 + "/.config/rollymouse/save.dat";
+#endif
+            FILE* wf = fopen(sp.c_str(), "wb");
+            unsigned int mg = 0x524F4C59u, szOld = (unsigned int)sizeof(V31SavePrefix);
+            if (wf) { fwrite(&mg, 4, 1, wf); fwrite(&szOld, 4, 1, wf); fwrite(&oldBin, 1, sizeof(oldBin), wf); fclose(wf); }
+            SaveData mig = SaveData::LoadFromDisk();
+            bool legacyLoadOk = (std::abs(mig.BestTimeRef(2) - 33.25f) < 0.01f && std::abs(mig.CampBestTimeRef(3) - 28.75f) < 0.01f &&
+                                 mig.CampStarRef(3) == 2 && mig.CampBestTimeRef(16) == -1.0f && mig.CampBestTimeRef(31) == -1.0f &&
+                                 mig.BestTimeRef(4) == -1.0f && mig.BestTimeRef(5) == -1.0f &&
+                                 mig.graphicsQuality == 1 && std::abs(mig.masterVol - 0.55f) < 0.01f);
+            mig.CampBestTimeRef(31) = 44.25f; mig.CampStarRef(31) = 3; mig.CampBestCollectRef(31) = 41;
+            mig.BestTimeRef(4) = 39.6f; mig.BestTimeRef(5) = 51.2f; mig.BestStarsRef(5) = 28;
+            mig.SaveToDisk();
+            SaveData mig2 = SaveData::LoadFromDisk();
+            bool newRoundOk = (std::abs(mig2.CampBestTimeRef(31) - 44.25f) < 0.01f && mig2.CampStarRef(31) == 3 &&
+                               mig2.CampBestCollectRef(31) == 41 && std::abs(mig2.BestTimeRef(4) - 39.6f) < 0.01f &&
+                               std::abs(mig2.BestTimeRef(5) - 51.2f) < 0.01f && mig2.BestStarsRef(5) == 28 &&
+                               std::abs(mig2.BestTimeRef(2) - 33.25f) < 0.01f);
+#ifdef _WIN32
+            if (hadEnv2) _putenv(("APPDATA=" + oldEnv2).c_str()); else _putenv("APPDATA=");
+#else
+            if (hadEnv2) setenv("HOME", oldEnv2.c_str(), 1); else unsetenv("HOME");
+#endif
+            g.save = bakSave;
+            log("  7A v3.1存档旧字节偏移不变=" + std::to_string((int)layoutOk) + "（旧结构 " + std::to_string((int)sizeof(V31SavePrefix)) + "B / 新结构 " + std::to_string((int)sizeof(SaveData)) + "B） v3.1短存档补零尾清洗=" + std::to_string((int)legacyLoadOk) + " 新32关+模式4/5扩展槽读写=" + std::to_string((int)newRoundOk));
+            if (!layoutOk || !legacyLoadOk || !newRoundOk) passG = false;
+        }
+
+        // 7B. Ramp top face normal/winding & yellow strip constant-thickness audit (Image-1 black hole & giant yellow wedges)
+        {
+            MeshBuilder mbMain, mbTrim;
+            mbMain.AddRampSolid(-7.5f, 7.5f, -68.0f, -78.0f, -1.2f, 0.0f, 1.85f, MatrixIdentity(), CColor(200,150,90), CColor(110,60,30), 0.125f, 0.125f, 1.85f - 1.2f);
+            mbTrim.AddRampSolid(-7.62f, -7.25f, -68.0f, -78.0f, -0.035f, 0.012f, 1.862f, MatrixIdentity(), CColor(240,190,40), CColor(200,150,30), 0.125f, 0.125f, 1.815f);
+            int topTriCount = 0, topWindingUp = 0;
+            for (size_t ti = 0; ti + 2 < mbMain.idx.size(); ti += 3) {
+                uint32_t ia = mbMain.idx[ti], ib = mbMain.idx[ti+1], ic = mbMain.idx[ti+2];
+                float nay = mbMain.n[ia*3+1], nby = mbMain.n[ib*3+1], ncy = mbMain.n[ic*3+1];
+                if (nay > 0.9f && nby > 0.9f && ncy > 0.9f) {
+                    topTriCount++;
+                    Vector3 pa = {mbMain.v[ia*3], mbMain.v[ia*3+1], mbMain.v[ia*3+2]};
+                    Vector3 pb = {mbMain.v[ib*3], mbMain.v[ib*3+1], mbMain.v[ib*3+2]};
+                    Vector3 pc = {mbMain.v[ic*3], mbMain.v[ic*3+1], mbMain.v[ic*3+2]};
+                    Vector3 cr = Vector3CrossProduct(Vector3Subtract(pb, pa), Vector3Subtract(pc, pa));
+                    if (cr.y > 1.0f) topWindingUp++; // front-facing when viewed from above (OpenGL CCW front face)
+                }
+            }
+            float z1MinY = 1e9f, z1MaxY = -1e9f;
+            for (size_t vi = 0; vi < mbTrim.VertCount(); ++vi) {
+                float vz = mbTrim.v[vi*3+2];
+                if (std::abs(vz - (-78.0f)) < 1e-3f) {
+                    float vy = mbTrim.v[vi*3+1];
+                    z1MinY = std::min(z1MinY, vy); z1MaxY = std::max(z1MaxY, vy);
+                }
+            }
+            float farTrimSpan = z1MaxY - z1MinY;
+            // Also verify in real Mode 3 track geometry
+            g.RebuildLevel(3);
+            bool realRampPresent = false;
+            for (const auto& r : g.lv.ramps) if (r.w >= 9.0f && r.y1 > r.y0 + 1.0f) realRampPresent = true;
+            bool rampOk = (topTriCount == 2 && topWindingUp == 2 && farTrimSpan > 0.02f && farTrimSpan < 0.06f && realRampPresent);
+            std::ostringstream rs;
+            rs << std::fixed << std::setprecision(3);
+            rs << "  7B 主斜坡顶面三角形数=" << topTriCount << "，从上方看正面（绕序朝上不被背面剔除）=" << topWindingUp
+               << "/2；黄漆条远端(z1=-78)厚度跨度=" << farTrimSpan << "m（阈值<0.06m，旧BUG达1.88m）；关卡实体坡道存在=" << (int)realRampPresent;
+            log(rs.str());
+            log(rampOk ? "  7B => PASS（黑洞与黄三角根因已消除）" : "  7B => FAIL");
+            if (!rampOk) passG = false;
+        }
+
+        // 7C. Fixed balloons never move / never re-randomize under time or culling stress
+        {
+            g.RebuildLevel(3);
+            auto snap = g.lv.fixedBalloons;
+            bool sizeOk = (snap.size() == 20);
+            bool farFromHud = true;
+            for (const auto& fb : snap) if (std::abs(fb.pos.x) < 40.0f) farFromHud = false;
+            for (int i = 0; i < 600; ++i) {
+                g.lv.Update(g.lv.curTime + 1.0f / 60.0f, 1.0f / 60.0f);
+                // Perturb obstacle random phases heavily to prove balloon generation stream is independent
+                if (!g.lv.obstacles.empty()) g.lv.obstacles[i % g.lv.obstacles.size()].phase += 0.73f;
+            }
+            bool identical = (g.lv.fixedBalloons.size() == snap.size());
+            if (identical) {
+                for (size_t i = 0; i < snap.size(); ++i) {
+                    if (g.lv.fixedBalloons[i].pos.x != snap[i].pos.x || g.lv.fixedBalloons[i].pos.y != snap[i].pos.y ||
+                        g.lv.fixedBalloons[i].pos.z != snap[i].pos.z || g.lv.fixedBalloons[i].scale != snap[i].scale ||
+                        g.lv.fixedBalloons[i].yaw != snap[i].yaw || g.lv.fixedBalloons[i].tint.r != snap[i].tint.r) identical = false;
+                }
+            }
+            bool balOk = sizeOk && farFromHud && identical;
+            log("  7C 固定热气球数量=" + std::to_string((int)snap.size()) + "，远离HUD近景区(|x|>=40m)=" + std::to_string((int)farFromHud) + "，600次Update+随机相位扰动后位置/缩放/朝向逐字节不变=" + std::to_string((int)identical));
+            log(balOk ? "  7C => PASS（热气球彻底固定在原地，绝不抽搐瞬移）" : "  7C => FAIL");
+            if (!balOk) passG = false;
+        }
+
+        // 7D. Input isolation: single-source ESC latch (no double-toggle), MMB latch, mouse look directions & pitch
+        {
+            bool escOnce = true;
+            // CRITICAL regression (Windows Update() latch survival): latch set by WndProc must survive Update()!
+            sysin::TestInjectMiddleClick();
+            sysin::Update(); // previously buggy Update() cleared s_mmbLatched here -> caught immediately!
+            bool mmbSurvivesUpdate = sysin::ConsumeMiddleClickEdge();
+            sysin::TestSetEscSuppressUntilRelease(false);
+            sysin::TestSimulatePhysicalEsc(false); sysin::Update();
+            sysin::TestSimulatePhysicalEsc(true);  sysin::Update(); // frame 1: physical ESC goes down
+            bool physFirstEdge = sysin::ConsumeEscapeEdge();
+            for (int f = 0; f < 20; ++f) { sysin::TestSimulatePhysicalEsc(true); sysin::Update(); } // holding ESC for 20 more frames
+            bool physNoRepeatWhileHeld = !sysin::ConsumeEscapeEdge();
+            sysin::TestSimulatePhysicalEsc(false); sysin::Update(); // release
+            bool physReleaseNoEdge = !sysin::ConsumeEscapeEdge();
+            sysin::TestSimulatePhysicalEsc(true); sysin::Update(); // second distinct press after release
+            bool physSecondPressFires = sysin::ConsumeEscapeEdge();
+            sysin::TestSimulatePhysicalEsc(false); sysin::Update();
+
+            // Focus-loss suppression: Alt+Tab while holding ESC must NOT trigger ESC edge on return until released
+            sysin::TestSetEscSuppressUntilRelease(true);
+            sysin::TestSimulatePhysicalEsc(true); sysin::Update();
+            bool suppressWhileHeldOnFocusBack = !sysin::ConsumeEscapeEdge();
+            sysin::TestSimulatePhysicalEsc(false); sysin::Update();
+            sysin::TestSimulatePhysicalEsc(true); sysin::Update();
+            bool firesAfterCleanRelease = sysin::ConsumeEscapeEdge();
+            sysin::TestSimulatePhysicalEsc(false); sysin::Update();
+
+            sysin::TestInjectEscapePress();
+            if (!sysin::ConsumeEscapeEdge()) escOnce = false;
+            if (sysin::ConsumeEscapeEdge() || sysin::ConsumeEscapeEdge()) escOnce = false; // subsequent reads same press = false
+            escOnce = escOnce && mmbSurvivesUpdate && physFirstEdge && physNoRepeatWhileHeld && physReleaseNoEdge && physSecondPressFires && suppressWhileHeldOnFocusBack && firesAfterCleanRelease;
+
+            // Simulate pause/resume across 30 frames with ESC cooldown debounce
+            g.state = ST_PLAY; g.escCooldown = 0.0f; g.focusGraceT = 0.0f; g.mouseLookMode = true;
+            auto simFrameEsc = [&](bool injectEsc, float dt) {
+                if (injectEsc) sysin::TestInjectEscapePress();
+                g.escCooldown = std::max(0.0f, g.escCooldown - dt);
+                bool edge = sysin::ConsumeEscapeEdge();
+                if (edge && g.escCooldown <= 0.0f) {
+                    if (g.state == ST_PLAY) { g.state = ST_PAUSE; g.escCooldown = 0.22f; }
+                    else if (g.state == ST_PAUSE) { g.state = ST_PLAY; g.escCooldown = 0.22f; }
+                }
+            };
+            simFrameEsc(true, 0.016f);
+            bool openedPause = (g.state == ST_PAUSE);
+            for (int f = 0; f < 15; ++f) simFrameEsc(false, 0.016f);
+            bool stayedPaused = (g.state == ST_PAUSE); // old double-read bug flipped back to ST_PLAY on frame 2!
+            // Now cooldown expired -> next press cleanly toggles back to ST_PLAY
+            simFrameEsc(true, 0.016f);
+            bool toggledBackPlay = (g.state == ST_PLAY);
+            // Run 10 frames idle so cooldown (0.22s? 10*0.016=0.16s < 0.22s) settles -> run 16 frames (0.256s > 0.22s)
+            for (int f = 0; f < 16; ++f) simFrameEsc(false, 0.016f);
+            // Now inject one press -> opens pause and stays paused for 20 frames even if key event buffer is never cleared
+            simFrameEsc(true, 0.016f);
+            for (int f = 0; f < 20; ++f) simFrameEsc(false, 0.016f);
+            bool staysPausedAfterFreshEsc = (g.state == ST_PAUSE);
+            g.state = ST_MENU; g.escCooldown = 0.0f; g.SyncCursorState();
+
+            // Middle click single-consumption latch
+            bool mmbLatchOk = true;
+            g.state = ST_PLAY; g.mouseLookMode = true; g.SyncCursorState();
+            sysin::TestInjectMiddleClick();
+            g.HandleMiddleClickToggleInput();
+            bool afterFirstMmb = (g.mouseLookMode == false);
+            g.HandleMiddleClickToggleInput(); // no new physical click
+            g.HandleMiddleClickToggleInput();
+            bool noRepeatToggle = (g.mouseLookMode == false);
+            sysin::TestInjectMiddleClick();
+            g.HandleMiddleClickToggleInput();
+            bool backToMouseLook = (g.mouseLookMode == true);
+            mmbLatchOk = (afterFirstMmb && noRepeatToggle && backToMouseLook);
+            sysin::SetMouseLookActive(false); // ensure menu has no mouse-look
+
+            // Mouse look yaw direction (mouse right -> camera looks toward +X) & pitch (mouse down -> camera orbit higher)
+            g.state = ST_PLAY; g.headlessNoCursorCapture = true; g.cursorCaptured = true; g.mouseLookMode = true;
+            g.RebuildLevel(0); g.pl.ResetForLevel(g.lv, 0);
+            g.pl.UpdateVisuals(g.lv, 0.5f, 1.0f);
+            g.SnapCameraNow();
+            sysin::SetMouseLookActive(true);
+            sysin::TestInjectMouseDelta(160.0f, 0.0f); // hardware push mouse right
+            float mdx = 0, mdy = 0; sysin::GetMouseDeltaConsume(mdx, mdy);
+            g.ApplyMouseLookDelta(mdx, mdy);
+            for (int i = 0; i < 40; ++i) g.UpdateChaseCam(1.0f / 60.0f);
+            float fwdXAfterRight = -std::sin(g.camYaw);
+            float camTargetY0 = g.cam.target.y, camPosY0 = g.cam.position.y;
+            g.ApplyMouseLookDelta(0.0f, 180.0f); // pull mouse down -> orbit higher -> look down
+            for (int i = 0; i < 40; ++i) g.UpdateChaseCam(1.0f / 60.0f);
+            float heightGain = (g.cam.position.y - camPosY0);
+            // Mouse up -> look up -> pitch offset negative
+            g.ApplyMouseLookDelta(0.0f, -300.0f);
+            for (int i = 0; i < 40; ++i) g.UpdateChaseCam(1.0f / 60.0f);
+            float heightAfterUp = (g.cam.position.y - camPosY0);
+            sysin::GetMouseDeltaConsume(mdx, mdy); // drain
+            bool mouseDirOk = (fwdXAfterRight > 0.15f && heightGain > 0.6f && heightAfterUp < heightGain);
+            log("  7D 物理沿明细: 首沿=" + std::to_string((int)physFirstEdge) +
+                " 按住不重复=" + std::to_string((int)physNoRepeatWhileHeld) +
+                " 松开无沿=" + std::to_string((int)physReleaseNoEdge) +
+                " 二次按下=" + std::to_string((int)physSecondPressFires) +
+                " 失焦抑制按住=" + std::to_string((int)suppressWhileHeldOnFocusBack) +
+                " 清洁松开后恢复=" + std::to_string((int)firesAfterCleanRelease) +
+                " 中键锁存跨Update存活=" + std::to_string((int)mmbSurvivesUpdate));
+            log("  7D ESC单次消费=" + std::to_string((int)escOnce) + " 按ESC开暂停后连跑15帧仍保持暂停=" + std::to_string((int)stayedPaused) + " 冷却后可恢复=" + std::to_string((int)toggledBackPlay) + " 再按ESC持续20帧不误关=" + std::to_string((int)staysPausedAfterFreshEsc) +
+                "；中键锁存单次切换不连跳=" + std::to_string((int)mmbLatchOk) + "；鼠标右移后朝向+X分量=" + std::to_string(fwdXAfterRight) + "（应>0.15），鼠标下移抬镜高度+" + std::to_string(heightGain) + "m，上移后=" + std::to_string(heightAfterUp));
+            log((escOnce && openedPause && stayedPaused && toggledBackPlay && staysPausedAfterFreshEsc && mmbLatchOk && mouseDirOk) ? "  7D => PASS（ESC/中键/鼠标视角全部符合预期）" : "  7D => FAIL");
+            if (!(escOnce && openedPause && stayedPaused && toggledBackPlay && staysPausedAfterFreshEsc && mmbLatchOk && mouseDirOk)) passG = false;
+            g.SyncCursorState();
+            g.headlessNoCursorCapture = true;
+            sysin::TestClearInputOverrides();
+        }
+
+        // 7E. Shield 2 charges, Boost pad + cooldown, Crumble lifecycle + support loss, Ice low friction + S brake, Glider air extension
+        {
+            // Shield
+            g.RebuildLevel(0);
+            g.pl.ResetForLevel(g.lv, 0); g.pl.assistStability = true; g.pl.events.clear();
+            g.pl.shieldCharges = 2; g.pl.shieldCooldown = 0.0f; g.pl.state = Player::RIDE;
+            g.pl.StartFallOff(g.lv, {1, 0, 0}, 12.0f);
+            bool sh1 = (g.pl.state == Player::RIDE && g.pl.shieldCharges == 1);
+            g.pl.shieldCooldown = 0.0f;
+            g.pl.StartFallOff(g.lv, {1, 0, 0}, 12.0f);
+            bool sh2 = (g.pl.state == Player::RIDE && g.pl.shieldCharges == 0);
+            g.pl.shieldCooldown = 0.0f;
+            g.pl.StartFallOff(g.lv, {1, 0, 0}, 12.0f);
+            bool sh3 = (g.pl.state == Player::FOOT);
+
+            // Boost pad trigger + extra cooldown decay
+            g.RebuildLevel(3);
+            int boostIdx = -1;
+            for (size_t i = 0; i < g.lv.obstacles.size(); ++i) if (g.lv.obstacles[i].type == OB_BOOST_PAD) { boostIdx = (int)i; break; }
+            bool boostTrig = false, boostCoolDecays = false;
+            if (boostIdx >= 0) {
+                auto& bo = g.lv.obstacles[boostIdx];
+                g.pl.ResetForLevel(g.lv, 0); g.pl.boostPadGrace = 0.0f;
+                g.pl.pos = {bo.x, bo.y + WHEEL_R + 0.01f, bo.z}; g.pl.prevPos = g.pl.pos;
+                g.pl.vel = {0, 0, -4.0f}; g.pl.heading = 0; g.pl.state = Player::RIDE; g.pl.onGround = true; g.pl.groundY = bo.y;
+                for (int k = 0; k < 3; ++k) AdvancePhysicsSubstep(g, PlayerInput{});
+                float spdB = std::hypot(g.pl.vel.x, g.pl.vel.z);
+                boostTrig = (spdB > 12.0f && bo.extra > 0.1f);
+                float ex0 = bo.extra;
+                for (int k = 0; k < 12; ++k) g.lv.Update(g.lv.curTime + FIXED_DT, FIXED_DT);
+                boostCoolDecays = (bo.extra < ex0 && bo.extra >= 0.0f);
+            }
+
+            // Crumble platform lifecycle & support loss when broken
+            g.RebuildCampaignLevel(4, 1);
+            int crIdx = -1;
+            for (int w = 4; w < 8 && crIdx < 0; ++w) {
+                g.RebuildCampaignLevel(w, 1);
+                for (size_t i = 0; i < g.lv.platforms.size(); ++i) if (g.lv.platforms[i].surfType == 2) { crIdx = (int)i; break; }
+            }
+            bool crTrig = false, crBroke = false, crLostSupport = false, crRebuilt = false;
+            if (crIdx >= 0) {
+                g.pl.ResetForLevel(g.lv, 0); g.pl.assistStability = true;
+                float ptop = g.lv.platforms[crIdx].top, px = g.lv.platforms[crIdx].x, pz = g.lv.platforms[crIdx].z;
+                g.pl.pos = {px, ptop + WHEEL_R + 0.01f, pz}; g.pl.prevPos = g.pl.pos; g.pl.vel = {0, 0, 0};
+                g.pl.heading = 0; g.pl.state = Player::RIDE; g.pl.onGround = true; g.pl.groundY = ptop;
+                for (int k = 0; k < 42; ++k) AdvancePhysicsSubstep(g, PlayerInput{});
+                crTrig = (g.lv.platforms[crIdx].crumbleTimer >= 0.0f && g.lv.platforms[crIdx].IsSolid());
+                for (int k = 0; k < 90 && g.lv.platforms[crIdx].IsSolid(); ++k) AdvancePhysicsSubstep(g, PlayerInput{});
+                crBroke = (!g.lv.platforms[crIdx].IsSolid() && g.lv.platforms[crIdx].respawnTimer > 2.0f);
+                for (int k = 0; k < 36; ++k) AdvancePhysicsSubstep(g, PlayerInput{});
+                crLostSupport = (g.pl.state != Player::RIDE || (g.pl.pos.y - WHEEL_R) < ptop - 0.25f);
+                for (int k = 0; k < 480; ++k) g.lv.Update(g.lv.curTime + FIXED_DT, FIXED_DT);
+                crRebuilt = (g.lv.platforms[crIdx].IsSolid() && g.lv.platforms[crIdx].crumbleTimer < 0.0f && g.lv.platforms[crIdx].respawnTimer <= 0.0f);
+            }
+
+            // Ice surface: low friction coasting + S pure brake (no reverse, no heading spin)
+            g.RebuildCampaignLevel(4, 0);
+            const Platform* iceP = nullptr;
+            for (const auto& p : g.lv.platforms) if (p.surfType == 1 && (!iceP || p.d > iceP->d)) iceP = &p;
+            bool icePresent = (iceP != nullptr), iceSlip = false, iceBrakePure = false;
+            float iceDrop = 0, woodDrop = 0, iceEndAlong = 0, iceHDev = 0;
+            if (iceP) {
+                auto runCoast = [&](float cx, float czTop, float pzStart, float topY, float& dropOut) {
+                    g.pl.ResetForLevel(g.lv, 0); g.pl.assistStability = true;
+                    g.pl.pos = {cx, topY + WHEEL_R + 0.01f, pzStart}; g.pl.prevPos = g.pl.pos; g.pl.vel = {0, 0, 0};
+                    g.pl.heading = 0; g.pl.prevHeading = 0; g.pl.state = Player::RIDE; g.pl.onGround = true; g.pl.groundY = topY;
+                    g.pl.charging = false; g.pl.hasPendingJump = false;
+                    PlayerInput wIn{}; wIn.w = true;
+                    for (int k = 0; k < 72; ++k) { AdvancePhysicsSubstep(g, wIn); if (g.pl.pos.z < pzStart - 8.0f) break; }
+                    float s0 = std::hypot(g.pl.vel.x, g.pl.vel.z);
+                    for (int k = 0; k < 36; ++k) AdvancePhysicsSubstep(g, PlayerInput{});
+                    float s1 = std::hypot(g.pl.vel.x, g.pl.vel.z);
+                    dropOut = s0 - s1;
+                };
+                float pzS = iceP->z + iceP->d * 0.5f - 2.2f;
+                runCoast(iceP->x, iceP->z, pzS, iceP->top, iceDrop);
+                // Wood reference on mode 0 wide start platform
+                g.RebuildLevel(0);
+                const Platform* woodP = nullptr;
+                for (const auto& p : g.lv.platforms) if (p.surfType == 0 && p.d >= 20.0f && (!woodP || std::abs(p.z - g.lv.startPos.z) < std::abs(woodP->z - g.lv.startPos.z))) woodP = &p;
+                if (!woodP) { for (const auto& p : g.lv.platforms) if (p.surfType == 0 && (!woodP || p.d > woodP->d)) woodP = &p; }
+                if (woodP) {
+                    float wzS = woodP->z + woodP->d * 0.5f - 2.2f;
+                    runCoast(Clampf(g.lv.startPos.x, woodP->x - woodP->w * 0.3f, woodP->x + woodP->w * 0.3f), woodP->z, wzS, woodP->top, woodDrop);
+                }
+                // S pure brake on ice
+                g.RebuildCampaignLevel(4, 0);
+                const Platform* ip2 = nullptr;
+                for (const auto& p : g.lv.platforms) if (p.surfType == 1) { ip2 = &p; break; }
+                g.pl.ResetForLevel(g.lv, 0); g.pl.assistStability = true;
+                float tz0 = ip2->z + std::min(iceP->d, ip2->d) * 0.0f; (void)tz0;
+                g.pl.pos = {ip2->x, ip2->top + WHEEL_R + 0.01f, ip2->z}; g.pl.prevPos = g.pl.pos; g.pl.vel = {0, 0, 0};
+                g.pl.heading = 0; g.pl.prevHeading = 0; g.pl.state = Player::RIDE; g.pl.onGround = true; g.pl.groundY = ip2->top;
+                g.pl.charging = false; g.pl.hasPendingJump = false;
+                PlayerInput wIn{}; wIn.w = true;
+                bool sawIce = false;
+                for (int k = 0; k < 72; ++k) { AdvancePhysicsSubstep(g, wIn); if (g.pl.onIceSurface) sawIce = true; }
+                float h0 = g.pl.heading;
+                PlayerInput sIn{}; sIn.s = true; sIn.sPressed = true;
+                for (int k = 0; k < 240; ++k) { AdvancePhysicsSubstep(g, sIn); sIn.sPressed = false; }
+                Vector3 fwdB = {-std::sin(g.pl.heading), 0, -std::cos(g.pl.heading)};
+                iceEndAlong = g.pl.vel.x * fwdB.x + g.pl.vel.z * fwdB.z;
+                iceHDev = std::abs(WrapAngle(g.pl.heading - h0));
+                iceSlip = sawIce && (woodDrop <= 0.01f || iceDrop < woodDrop);
+                iceBrakePure = (std::abs(iceEndAlong) < 0.55f && iceHDev < 0.02f && iceEndAlong > -0.3f);
+            }
+
+            // Glider extends air time & range vs ballistic free-fall from identical altitude (high above bollards)
+            g.RebuildLevel(0);
+            auto runAirDrop = [&](bool withGlider, float& airSec, float& horizDist) {
+                g.pl.ResetForLevel(g.lv, 0); g.pl.assistStability = true;
+                g.pl.pos = {g.lv.startPos.x + 65.0f, 22.0f, g.lv.startPos.z}; g.pl.prevPos = g.pl.pos;
+                g.pl.vel = {0, 0, -10.0f}; g.pl.heading = 0; g.pl.prevHeading = 0;
+                g.pl.state = Player::RIDE; g.pl.onGround = false; g.pl.coyoteTimer = 0.0f; g.pl.timeSinceJump = 1.0f;
+                g.pl.charging = false; g.pl.hasPendingJump = false; g.pl.dashTimer = 0.0f;
+                g.pl.hasGlider = withGlider; g.pl.gliderFuel = 100.0f; g.pl.gliderLatch = false; g.pl.gliderActive = false;
+                g.pl.spaceReleasedSinceJump = false;
+                PlayerInput relIn{}; relIn.spaceHeld = false;
+                for (int k = 0; k < 4; ++k) AdvancePhysicsSubstep(g, relIn); // release Space once so latch can arm
+                Vector3 pStart = g.pl.pos;
+                PlayerInput holdIn{}; holdIn.spaceHeld = true;
+                int steps = 0, maxSteps = 720; // 6.0s cap
+                bool sawActive = false;
+                while (steps < maxSteps) {
+                    AdvancePhysicsSubstep(g, holdIn);
+                    if (g.pl.gliderActive) sawActive = true;
+                    steps++;
+                    if (g.pl.pos.y < 6.0f) break;
+                }
+                airSec = steps * FIXED_DT;
+                horizDist = std::hypot(g.pl.pos.x - pStart.x, g.pl.pos.z - pStart.z);
+                return sawActive;
+            };
+            float gAir = 0, gDist = 0, bAir = 0, bDist = 0;
+            bool sawGActive = runAirDrop(true, gAir, gDist);
+            runAirDrop(false, bAir, bDist);
+            bool gliderOk = (sawGActive && gAir > bAir * 1.6f && gDist > bDist + 8.0f);
+
+            log("  7E 护盾2层拦截后第3击脱轮=" + std::to_string((int)(sh1 && sh2 && sh3)) +
+                "；加速带触发提速+冷却倒计时=" + std::to_string((int)(boostTrig && boostCoolDecays)) +
+                "；崩塌平台踩上摇晃0.8s->碎裂失支撑->3.2s重建: 触发=" + std::to_string((int)crTrig) + " 碎裂=" + std::to_string((int)crBroke) + " 失支撑=" + std::to_string((int)crLostSupport) + " 重建=" + std::to_string((int)crRebuilt));
+            std::ostringstream iceLog;
+            iceLog << std::fixed << std::setprecision(3);
+            iceLog << "  冰面存在=" << (int)icePresent << " 0.3s滑行减速: 冰面-" << iceDrop << "m/s vs 木面-" << woodDrop << "m/s；冰面S纯刹车末速度=" << iceEndAlong << "m/s 航向偏移=" << iceHDev << "rad";
+            log(iceLog.str());
+            std::ostringstream gLog;
+            gLog << std::fixed << std::setprecision(2);
+            gLog << "  滑翔翼滞空 " << gAir << "s / 水平位移 " << gDist << "m vs 自由落体滞空 " << bAir << "s / 位移 " << bDist << "m（同高度22m垂直落差16m）";
+            log(gLog.str());
+            bool physOk = (sh1 && sh2 && sh3 && boostTrig && boostCoolDecays && crTrig && crBroke && crLostSupport && crRebuilt && icePresent && iceSlip && iceBrakePure && gliderOk);
+            log(physOk ? "  7E => PASS（五大新玩法物理机制全部实测生效）" : "  7E => FAIL");
+            if (!physOk) passG = false;
+        }
+
+        // 7F. Difficulty ramp-up objective check: chapters 7-8 obstacle speeds & counts exceed chapters 1-2
+        {
+            auto measureWorldHazardSpeed = [&](int w) {
+                double sum = 0; int cnt = 0; long long obsTot = 0;
+                for (int s = 0; s < 4; ++s) {
+                    g.RebuildCampaignLevel(w, s);
+                    obsTot += (long long)g.lv.obstacles.size();
+                    for (const auto& o : g.lv.obstacles) {
+                        if (o.type == OB_PENDULUM || o.type == OB_SPINNER || o.type == OB_SLIDER || o.type == OB_ROLL_CHEESE) {
+                            sum += o.speed; cnt++;
+                        }
+                    }
+                }
+                double avgSpd = (cnt > 0) ? sum / cnt : 0.0;
+                return std::make_pair(avgSpd, obsTot);
+            };
+            auto w01 = measureWorldHazardSpeed(0), w02 = measureWorldHazardSpeed(1);
+            auto w67 = measureWorldHazardSpeed(6), w78 = measureWorldHazardSpeed(7);
+            double baseSpd = (w01.first + w02.first) * 0.5;
+            double lateSpd = (w67.first + w78.first) * 0.5;
+            int meanDiffW01 = 0, meanDiffW78 = 0;
+            for (int s = 0; s < 4; ++s) { meanDiffW01 += CAMPAIGN_SUBS[0][s].difficulty + CAMPAIGN_SUBS[1][s].difficulty; meanDiffW78 += CAMPAIGN_SUBS[6][s].difficulty + CAMPAIGN_SUBS[7][s].difficulty; }
+            bool diffOk = (CAMPAIGN_WORLD_COUNT == 8 && CAMPAIGN_TOTAL_SUBS == 32 && lateSpd > baseSpd * 1.25 && meanDiffW78 > meanDiffW01 * 2);
+            std::ostringstream dl;
+            dl << std::fixed << std::setprecision(2);
+            dl << "  7F 难度曲线：前2章动态机关平均速度=" << baseSpd << " vs 后2章=" << lateSpd << "（提升 " << ((lateSpd / std::max(0.01, baseSpd) - 1.0) * 100.0) << "%）；难度评分均值 前2章=" << (meanDiffW01 / 8.0) << " -> 后2章=" << (meanDiffW78 / 8.0) << "；总关卡 8章×4=32小关（96星）";
+            log(dl.str());
+            log(diffOk ? "  7F => PASS（闯关难度显著加大，8大章32小关齐全）" : "  7F => FAIL");
+            if (!diffOk) passG = false;
+        }
+
+        // Restore clean default test baseline for any downstream code
+        g.pl.assistStability = true;
+        g.state = ST_MENU;
+        log(passG ? "  [7] v3.2 专项验收 => ALL PASS" : "  [7] v3.2 专项验收 => FAIL");
+        if (!passG) allOk = false;
+    }
+
     log(std::string("=== 总体结果: ") + (allOk ? "全部通过 (ALL PASS)" : "存在失败项 (FAIL)") + " ===");
     std::ofstream f(reportPath);
     if (f.is_open()) { f << os.str(); f.close(); }
 
+    if (g.cursorCaptured) { EnableCursor(); g.cursorCaptured = false; }
+    sysin::SetMouseLookActive(false);
+    sysin::Shutdown();
     g.pl.Unload();
     return allOk ? 0 : 1;
 }
@@ -1479,7 +2219,7 @@ int main(int argc, char** argv) {
     }
 
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE);
-    InitWindow(1600, 900, "ROLLY MOUSE - Native PC Edition");
+    InitWindow(1600, 900, "ROLLY MOUSE - Native PC Edition v3.2");
     SetWindowMinSize(960, 540);
     SetExitKey(KEY_NULL);
     SetTargetFPS(240);
@@ -1497,6 +2237,8 @@ int main(int argc, char** argv) {
     g.UpdateMenuCam(0.0f);
 
     if (modeArg == "--shots") {
+        g.headlessNoCursorCapture = true;
+        sysin::Init(GetWindowHandle());
         std::string dir = (argc > 2) ? argv[2] : "shots";
         MakeDirs(dir);
         int W = 1920, H = 1080;
@@ -1918,6 +2660,210 @@ int main(int argc, char** argv) {
             });
         }
 
+        // 23. Image-1 bug regression showcase: Mode 3 main ramp solid top, thin yellow edge strips, fixed balloons away from HUD
+        {
+            g.RebuildLevel(3);
+            g.pl.ResetForLevel(g.lv, 0);
+            float rz0 = -68.0f, ry0 = 0.0f, ry1 = 1.85f, rx = 0.0f;
+            float bestLen = 0.0f;
+            for (const auto& r : g.lv.ramps) {
+                float L = std::abs(r.z0 - r.z1);
+                if (r.w >= 9.0f && r.y1 > r.y0 + 1.0f && L > bestLen) { bestLen = L; rz0 = r.z0; ry0 = r.y0; ry1 = r.y1; rx = r.x; }
+            }
+            // Stand on the slope itself (past the hurdle at z=-62.2) so the ramp deck and far platform are unobstructed
+            const float fracOnRamp = 0.42f;
+            float pzShot = rz0 - bestLen * fracOnRamp;
+            float pySurf = ry0 + (ry1 - ry0) * fracOnRamp;
+            g.pl.pos = {rx, pySurf + WHEEL_R + 0.02f, pzShot}; g.pl.prevPos = g.pl.pos;
+            g.pl.vel = {0, 0, 0}; g.pl.heading = 0.0f; g.pl.prevHeading = 0.0f;
+            g.pl.state = Player::RIDE; g.pl.onGround = true; g.pl.groundY = pySurf;
+            g.pl.verletInit = false;
+            SimAdvance(g, 0.6f, PlayerInput{});
+            g.pl.UpdateVisuals(g.lv, 0.2f, 1.0f);
+            g.camGroundY = g.pl.pos.y - WHEEL_R;
+            g.camYaw = 0.0f; g.camViewYaw = 0.0f; g.camViewPitch = 0.0f; g.camPitchSmooth = 0.0f;
+            Camera3D c = g.cam;
+            g.ComputeChasePosTarget(c, g.pl.renderWheelPos, 0.0f, 0.0f);
+            c.fovy = 56.0f;
+            g.runTime = 88.1f;
+            for (int q = 0; q < 5; ++q) g.ui.groupAlpha[q] = 0.92f;
+            g.pl.lastCheckpointIdx = std::min(5, (int)g.lv.checkpoints.size() - 1);
+            renderToPng("23_mode3_main_ramp_fixed.png", [&]() {
+                g.DrawSceneWorld(c, g.pl.GetFocusPoint());
+                g.ui.DrawModeHud(g.pl, g.lv, g.runTime, W, H);
+                g.ui.DrawPlayExtras(g.pl, true, 236, 2, W, H);
+                g.ui.DrawGearAndMouseBadge(g.pl, true, W, H);
+                PlayerInput ki{}; ki.w = true;
+                g.ui.DrawBottomKeycaps(g.pl, ki, 0.016f, W, H);
+            });
+        }
+
+        // 24. Main menu with 7 cards (World Campaign 32 levels + 6 standalone modes)
+        {
+            g.GoToMenu();
+            g.UpdateMenuCam(2.2f);
+            g.ui.groupAlpha[0] = 0.88f;
+            g.menuSel = 0;
+            renderToPng("24_main_menu_7cards.png", [&]() {
+                g.DrawSceneWorld(g.cam, g.pl.GetFocusPoint());
+                g.ui.DrawMainMenu(2.2f, g.save, g.menuSel, false, W, H);
+            });
+        }
+
+        // 25. Campaign select: Chapter 5 (ice world) selected -> 8 chapter cards on top, 4 sub-level cards
+        {
+            SaveData demo8 = g.save;
+            demo8.campAllUnlocked = true;
+            for (int i = 0; i < CAMPAIGN_TOTAL_SUBS; ++i) {
+                demo8.CampStarRef(i) = (i % 3 == 0) ? 3 : 2;
+                demo8.CampBestTimeRef(i) = 29.5f + (i % 9);
+                demo8.CampBestCollectRef(i) = 26 + (i % 6);
+            }
+            g.RebuildCampaignLevel(4, 1);
+            g.pl.ResetForLevel(g.lv, 0);
+            SimAdvance(g, 0.8f, PlayerInput{});
+            g.UpdateCampaignPreviewCam(1.6f);
+            Camera3D c = g.cam;
+            renderToPng("25_campaign_select_chapter5.png", [&]() {
+                g.DrawSceneWorld(c, g.pl.GetFocusPoint());
+                g.ui.DrawCampaignSelect(demo8, 4, 1, 1.6f, W, H);
+            });
+
+            g.RebuildCampaignLevel(7, 3);
+            g.pl.ResetForLevel(g.lv, 0);
+            SimAdvance(g, 0.8f, PlayerInput{});
+            g.UpdateCampaignPreviewCam(2.4f);
+            c = g.cam;
+            renderToPng("26_campaign_select_chapter8.png", [&]() {
+                g.DrawSceneWorld(c, g.pl.GetFocusPoint());
+                g.ui.DrawCampaignSelect(demo8, 7, 3, 2.4f, W, H);
+            });
+        }
+
+        // 27. Chapter 5-2 crumble ice bridge gameplay (shaking warning state visible)
+        {
+            g.RebuildCampaignLevel(4, 1);
+            g.pl.ResetForLevel(g.lv, 0);
+            PlayerInput fwd{}; fwd.w = true;
+            SimAdvance(g, 1.8f, fwd);
+            // Place player right before a crumble chain and trigger nearby crumble platforms into shake state
+            int cpIdx = -1;
+            for (size_t i = 0; i < g.lv.platforms.size(); ++i) if (g.lv.platforms[i].surfType == 2) { cpIdx = (int)i; break; }
+            if (cpIdx >= 0) {
+                auto& cpP = g.lv.platforms[cpIdx];
+                g.pl.pos = {cpP.x, cpP.top + WHEEL_R + 0.01f, cpP.z + 3.6f}; g.pl.prevPos = g.pl.pos;
+                g.pl.vel = {0, 0, -5.0f}; g.pl.heading = 0; g.pl.groundY = cpP.top;
+                cpP.crumbleTimer = 0.42f;
+                SimAdvance(g, 0.12f, fwd);
+                g.lv.platforms[cpIdx].crumbleTimer = 0.45f;
+            }
+            g.pl.shieldCharges = 2; g.pl.shieldCooldown = 0.0f;
+            g.pl.UpdateVisuals(g.lv, 0.2f, 1.0f);
+            g.SnapCameraNow();
+            for (int i = 0; i < 10; ++i) g.UpdateChaseCam(1.0f / 60.0f);
+            Camera3D c = g.cam;
+            g.runTime = 18.6f;
+            for (int q = 0; q < 5; ++q) g.ui.groupAlpha[q] = 0.92f;
+            renderToPng("27_level_5_2_crumble_ice.png", [&]() {
+                g.DrawSceneWorld(c, g.pl.GetFocusPoint());
+                g.ui.DrawCampaignHud(g.lv, g.pl, g.runTime, W, H);
+                g.ui.DrawPlayExtras(g.pl, true, 182, 2, W, H);
+                g.ui.DrawGearAndMouseBadge(g.pl, true, W, H);
+                g.ui.DrawBottomKeycaps(g.pl, fwd, 0.016f, W, H);
+            });
+        }
+
+        // 28. Chapter 7-1 neon boost pad + glider wings deployed mid-air + shield bubble
+        {
+            g.RebuildCampaignLevel(6, 0);
+            g.pl.ResetForLevel(g.lv, 0);
+            PlayerInput fwd{}; fwd.w = true; fwd.dashPressed = false;
+            SimAdvance(g, 1.2f, fwd);
+            g.pl.hasGlider = true; g.pl.gliderFuel = 78.0f;
+            g.pl.shieldCharges = 2; g.pl.shieldCooldown = 0.0f;
+            g.pl.pos.y += 6.5f; g.pl.prevPos = g.pl.pos; g.pl.vel = {0, -1.5f, -12.0f}; g.pl.onGround = false;
+            g.pl.timeSinceJump = 0.6f; g.pl.coyoteTimer = 0.0f; g.pl.spaceReleasedSinceJump = true;
+            PlayerInput glideIn{}; glideIn.spaceHeld = true; glideIn.w = true;
+            SimAdvance(g, 0.35f, glideIn);
+            for (int i = 0; i < 8; ++i) g.pl.UpdateVisuals(g.lv, 0.05f, 1.0f);
+            g.SnapCameraNow();
+            for (int i = 0; i < 20; ++i) g.UpdateChaseCam(1.0f / 60.0f);
+            Camera3D c = g.cam;
+            g.runTime = 14.2f;
+            for (int q = 0; q < 5; ++q) g.ui.groupAlpha[q] = 0.92f;
+            renderToPng("28_level_7_1_boost_glider.png", [&]() {
+                g.DrawSceneWorld(c, g.pl.GetFocusPoint());
+                g.ui.DrawCampaignHud(g.lv, g.pl, g.runTime, W, H);
+                g.ui.DrawPlayExtras(g.pl, true, 205, 2, W, H);
+                g.ui.DrawGearAndMouseBadge(g.pl, true, W, H);
+                g.ui.DrawBottomKeycaps(g.pl, glideIn, 0.016f, W, H);
+            });
+        }
+
+        // 29. Mode 4 Time Attack HUD (countdown time bank + checkpoint/ring/star bonus rule)
+        {
+            g.StartMode(4);
+            PlayerInput fwd{}; fwd.w = true;
+            SimAdvance(g, 2.1f, fwd);
+            g.timeBank = 21.35f;
+            g.pl.shieldCharges = 1;
+            g.pl.UpdateVisuals(g.lv, 0.2f, 1.0f);
+            g.SnapCameraNow();
+            for (int i = 0; i < 10; ++i) g.UpdateChaseCam(1.0f / 60.0f);
+            Camera3D c = g.cam;
+            for (int q = 0; q < 5; ++q) g.ui.groupAlpha[q] = 0.92f;
+            renderToPng("29_mode4_time_attack_hud.png", [&]() {
+                g.DrawSceneWorld(c, g.pl.GetFocusPoint());
+                g.ui.DrawModeHud(g.pl, g.lv, g.runTime, W, H);
+                g.ui.DrawSpecialModeHud(4, g.timeBank, 0.0f, g.pl, W, H);
+                g.ui.DrawGearAndMouseBadge(g.pl, true, W, H);
+                g.ui.DrawPlayExtras(g.pl, true, 241, 2, W, H);
+                g.ui.DrawBottomKeycaps(g.pl, fwd, 0.016f, W, H);
+            });
+        }
+
+        // 30. Mode 5 Giant Cheese Pursuit: huge runaway cheese wheel looming behind player
+        {
+            g.StartMode(5);
+            PlayerInput fwd{}; fwd.w = true;
+            SimAdvance(g, 2.2f, fwd);
+            g.pursuitX = g.pl.pos.x + 0.9f;
+            g.pursuitZ = g.pl.pos.z + 12.2f;
+            g.pursuitY = g.PursuitGroundAt(g.pursuitX, g.pursuitZ) + 2.55f;
+            g.pursuitRoll = 3.6f;
+            g.pursuitGrace = 0.0f;
+            g.pl.shieldCharges = 1;
+            g.pl.UpdateVisuals(g.lv, 0.2f, 1.0f);
+            g.camGroundY = g.pl.pos.y - WHEEL_R;
+            g.camViewYaw = -0.42f; g.camYaw = g.pl.renderHeading + g.camViewYaw;
+            g.camInitBlend = 1.0f;
+            for (int i = 0; i < 20; ++i) g.UpdateChaseCam(1.0f / 60.0f);
+            Camera3D c = g.cam;
+            for (int q = 0; q < 5; ++q) g.ui.groupAlpha[q] = 0.92f;
+            float pd = std::max(0.0f, g.pursuitZ - g.pl.pos.z);
+            renderToPng("30_mode5_pursuit_cheese_wheel.png", [&]() {
+                g.DrawSceneWorld(c, g.pl.GetFocusPoint());
+                g.ui.DrawModeHud(g.pl, g.lv, g.runTime, W, H);
+                g.ui.DrawSpecialModeHud(5, 0.0f, pd, g.pl, W, H);
+                g.ui.DrawGearAndMouseBadge(g.pl, true, W, H);
+                g.ui.DrawPlayExtras(g.pl, true, 228, 2, W, H);
+                g.ui.DrawBottomKeycaps(g.pl, fwd, 0.016f, W, H);
+            });
+        }
+
+        // 31. Pause menu triggered via ESC path (menu drawn cleanly, cursor free)
+        {
+            g.StartMode(3);
+            PlayerInput fwd{}; fwd.w = true;
+            SimAdvance(g, 1.4f, fwd);
+            g.SnapCameraNow();
+            Camera3D c = g.cam;
+            renderToPng("31_pause_menu_esc_open.png", [&]() {
+                g.DrawSceneWorld(c, g.pl.GetFocusPoint());
+                g.ui.DrawPauseMenu(g.save, false, 0, W, H, false);
+            });
+        }
+
         g.UnloadGraphics();
         g.audio.Unload();
         if (IsAudioDeviceReady()) CloseAudioDevice();
@@ -1926,13 +2872,23 @@ int main(int argc, char** argv) {
     }
 
     // Normal interactive game loop
+    sysin::Init(GetWindowHandle()); // Detach Chinese/foreign IME while focused, hook RawInput, latch physical ESC
+    g.mouseLookMode = true;         // User requirement: mouse rotates camera by default on launch
     g.GoToMenu();
     bool wasFocused = true;
 
     while (!WindowShouldClose()) {
+        // 1) Poll low-level isolated inputs ONCE per frame BEFORE any state logic.
+        //    ESC comes ONLY from physical GetAsyncKeyState rising edge (IME cannot eat it) and is latched once.
+        sysin::Update();
         float dt = GetFrameTime();
         if (dt > 0.1f) dt = 0.1f;
         if (dt <= 0.0f) dt = 1.0f / 240.0f;
+        g.escCooldown = std::max(0.0f, g.escCooldown - dt);
+        g.focusGraceT = std::max(0.0f, g.focusGraceT - dt);
+
+        g.HandleMiddleClickToggleInput(); // Middle mouse toggles mouse-look <-> free cursor (single latch, never double-toggles)
+        bool escPressed = sysin::ConsumeEscapeEdge(); // Consume once; all branches share this single bool this frame
 
         if (IsKeyPressed(KEY_F11)) ToggleFullscreen();
         if (IsKeyPressed(KEY_F3)) {
@@ -1954,15 +2910,32 @@ int main(int argc, char** argv) {
         }
 
         bool focused = IsWindowFocused();
-        if (wasFocused && !focused && g.state == ST_PLAY) { g.state = ST_PAUSE; g.pauseKb = false; g.pauseSel = 0; }
+        if (wasFocused && !focused && g.state == ST_PLAY) {
+            g.state = ST_PAUSE; g.pauseKb = false; g.pauseSel = 0;
+            g.spaceDownPrev = false; g.pl.charging = false;
+            g.escCooldown = 0.25f;
+            g.audio.UpdateRolling(false, 0.0f, false);
+            g.SyncCursorState();
+        }
+        if (!wasFocused && focused) {
+            g.focusGraceT = 0.35f;
+            g.escCooldown = std::max(g.escCooldown, 0.20f);
+            g.SyncCursorState();
+        }
         wasFocused = focused;
 
         if (g.state == ST_MENU) {
             g.menuTime += dt;
-            if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) { g.menuSel = (g.menuSel + 4) % 5; g.menuKb = true; }
-            if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) { g.menuSel = (g.menuSel + 1) % 5; g.menuKb = true; }
+            if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) { g.menuSel = (g.menuSel + 6) % 7; g.menuKb = true; }
+            if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) { g.menuSel = (g.menuSel + 1) % 7; g.menuKb = true; }
             float mdt = dt;
-            while (mdt > 1e-5f) { float h = std::min(mdt, FIXED_DT); g.lv.Update(g.lv.curTime + h, h); g.pl.StepPhysics(g.lv, h, PlayerInput{}); mdt -= h; }
+            while (mdt > 1e-5f) {
+                float h = std::min(mdt, FIXED_DT);
+                g.lv.Update(g.lv.curTime + h, h);
+                g.pl.StepPhysics(g.lv, h, PlayerInput{});
+                mdt -= h;
+            }
+            g.lv.mechEvents.clear();
             g.pl.UpdateVisuals(g.lv, dt, 1.0f);
             g.UpdateMenuCam(g.menuTime);
             g.StepParticles(dt);
@@ -1975,12 +2948,12 @@ int main(int argc, char** argv) {
                 if (g.menuSel == 0) mres.action = 5;
                 else { mres.action = 1; mres.modeArg = g.menuSel - 1; }
             }
-            if (IsKeyPressed(KEY_ESCAPE) && !mres.action) mres.action = 4;
+            // ESC intentionally does NOT quit from main menu (prevents accidental exit after pause); click button to quit.
             g.ui.UpdateAndDrawToasts(dt, GetScreenWidth(), GetScreenHeight());
             EndDrawing();
 
             if (mres.action == 1) { g.audio.PlayClick(); g.StartMode(mres.modeArg); }
-            else if (mres.action == 5) { g.audio.PlayClick(); g.campWorld = 0; g.campSub = 0; g.OpenCampaignSelect(); }
+            else if (mres.action == 5) { g.audio.PlayClick(); g.campWorld = std::min(g.campWorld, CAMPAIGN_WORLD_COUNT - 1); g.campSub = std::min(g.campSub, 3); g.OpenCampaignSelect(); }
             else if (mres.action == 4) break;
             else if (mres.action == 10) { g.save.assistStability = !g.save.assistStability; g.pl.assistStability = g.save.assistStability; g.save.SaveToDisk(); }
             else if (mres.action == 11) { g.save.shadowQuality = (g.save.shadowQuality > 0) ? 0 : 1; g.save.SaveToDisk(); }
@@ -1990,17 +2963,20 @@ int main(int argc, char** argv) {
         if (g.state == ST_CAMP) {
             g.menuTime += dt;
             bool kbMoved = false;
-            if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) { g.campWorld = (g.campWorld + 3) % 4; kbMoved = true; }
-            if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) { g.campWorld = (g.campWorld + 1) % 4; kbMoved = true; }
+            // 2-row x 4-column chapter grid: UP/DOWN switches row (chapter +/- 4), LEFT/RIGHT cycles 4 sub-levels
+            if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) { g.campWorld = (g.campWorld + 4) % CAMPAIGN_WORLD_COUNT; kbMoved = true; }
+            if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) { g.campWorld = (g.campWorld + 4) % CAMPAIGN_WORLD_COUNT; kbMoved = true; }
             if (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_A)) { g.campSub = (g.campSub + 3) % 4; kbMoved = true; }
             if (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D)) { g.campSub = (g.campSub + 1) % 4; kbMoved = true; }
             if (kbMoved) g.audio.PlayClick();
             if (IsKeyPressed(KEY_U)) {
                 g.save.campAllUnlocked = !g.save.campAllUnlocked;
                 g.save.SaveToDisk();
-                g.ui.PushToast(g.save.campAllUnlocked ? "已开启自由解锁：全部 16 小关可玩" : "已恢复逐关解锁进度", CColor(255, 222, 92));
+                g.ui.PushToast(g.save.campAllUnlocked ? "已开启自由解锁：全部 32 小关可玩" : "已恢复逐关解锁进度", CColor(255, 222, 92));
             }
 
+            g.campWorld = std::max(0, std::min(CAMPAIGN_WORLD_COUNT - 1, g.campWorld));
+            g.campSub = std::max(0, std::min(3, g.campSub));
             if (!g.lv.IsCampaign() || g.lv.campaignWorld != g.campWorld || g.lv.campaignSub != g.campSub || g.lv.staticChunks.empty()) {
                 g.RebuildCampaignLevel(g.campWorld, g.campSub);
                 g.pl.ResetForLevel(g.lv, 0);
@@ -2008,6 +2984,7 @@ int main(int argc, char** argv) {
             }
             float mdt = dt;
             while (mdt > 1e-5f) { float h = std::min(mdt, FIXED_DT); g.lv.Update(g.lv.curTime + h, h); g.pl.StepPhysics(g.lv, h, PlayerInput{}); mdt -= h; }
+            g.lv.mechEvents.clear();
             g.pl.UpdateVisuals(g.lv, dt, 1.0f);
             g.UpdateCampaignPreviewCam(g.menuTime);
             g.StepParticles(dt);
@@ -2017,37 +2994,38 @@ int main(int argc, char** argv) {
             g.DrawSceneWorld(g.cam, g.pl.GetFocusPoint());
             MenuResult cres = g.ui.DrawCampaignSelect(g.save, g.campWorld, g.campSub, g.menuTime, GetScreenWidth(), GetScreenHeight());
             if (IsKeyPressed(KEY_ENTER) && !cres.action) { cres.action = 1; cres.modeArg = g.campWorld * 4 + g.campSub; }
-            if (IsKeyPressed(KEY_ESCAPE) && !cres.action) cres.action = 2;
+            if (escPressed && g.escCooldown <= 0.0f && !cres.action) { cres.action = 2; g.escCooldown = 0.22f; }
             g.ui.UpdateAndDrawToasts(dt, GetScreenWidth(), GetScreenHeight());
             EndDrawing();
 
             if (cres.action == 1) {
-                int w = std::max(0, std::min(3, cres.modeArg / 4)), s = std::max(0, std::min(3, cres.modeArg % 4));
+                int w = std::max(0, std::min(CAMPAIGN_WORLD_COUNT - 1, cres.modeArg / 4)), s = std::max(0, std::min(3, cres.modeArg % 4));
                 if (g.save.IsCampUnlocked(w, s)) { g.audio.PlayClick(); g.StartCampaignLevel(w, s); }
                 else g.ui.PushToast("该小关尚未解锁：先通关前一小关，或按 U 开启自由解锁", CColor(255, 190, 100));
             } else if (cres.action == 2) { g.audio.PlayClick(); g.GoToMenu(); }
             else if (cres.action == 3) {
                 g.save.campAllUnlocked = !g.save.campAllUnlocked;
                 g.save.SaveToDisk();
-                g.ui.PushToast(g.save.campAllUnlocked ? "已开启自由解锁：全部 16 小关可玩" : "已恢复逐关解锁进度", CColor(255, 222, 92));
+                g.ui.PushToast(g.save.campAllUnlocked ? "已开启自由解锁：全部 32 小关可玩" : "已恢复逐关解锁进度", CColor(255, 222, 92));
             } else if (cres.action == 4) {
-                int nw = std::max(0, std::min(3, cres.modeArg));
+                int nw = std::max(0, std::min(CAMPAIGN_WORLD_COUNT - 1, cres.modeArg));
                 if (nw != g.campWorld) g.audio.PlayClick();
                 g.campWorld = nw;
             } else if (cres.action == 5) {
                 g.audio.PlayClick();
-                g.campWorld = std::max(0, std::min(3, cres.modeArg / 4));
+                g.campWorld = std::max(0, std::min(CAMPAIGN_WORLD_COUNT - 1, cres.modeArg / 4));
                 g.campSub = std::max(0, std::min(3, cres.modeArg % 4));
             }
             continue;
         }
 
         if (g.state == ST_PAUSE) {
+            g.SyncCursorState(); // Cursor released so pause buttons are clickable
             int codes[7] = {1, 2, 4, 5, 6, 3, 7};
             if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) { g.pauseSel = (g.pauseSel + 6) % 7; g.pauseKb = true; }
             if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) { g.pauseSel = (g.pauseSel + 1) % 7; g.pauseKb = true; }
             int pa = 0;
-            if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_P)) pa = 1;
+            if ((escPressed && g.escCooldown <= 0.0f) || IsKeyPressed(KEY_P)) { pa = 1; g.escCooldown = 0.25f; }
             if (IsKeyPressed(KEY_ENTER)) pa = codes[g.pauseSel];
 
             BeginDrawing();
@@ -2058,7 +3036,7 @@ int main(int argc, char** argv) {
             EndDrawing();
 
             switch (pres.action) {
-                case 1: g.state = ST_PLAY; break;
+                case 1: g.state = ST_PLAY; g.escCooldown = 0.22f; g.spaceDownPrev = IsKeyDown(KEY_SPACE); break;
                 case 2: if (g.lv.IsCampaign()) g.StartCampaignLevel(g.lv.campaignWorld, g.lv.campaignSub); else g.StartMode(g.lv.mode); break;
                 case 3: g.save.SaveToDisk(); if (g.lv.IsCampaign()) g.OpenCampaignSelect(); else g.GoToMenu(); break;
                 case 4:
@@ -2076,20 +3054,19 @@ int main(int argc, char** argv) {
                 case 7: goto QUIT_ALL;
                 default: break;
             }
+            g.SyncCursorState();
             continue;
         }
 
         if (g.state == ST_WIN) {
+            g.SyncCursorState();
             bool isCampWin = g.lv.IsCampaign();
             if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_LEFT)) g.winSel = (g.winSel + 2) % 3;
             if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_RIGHT)) g.winSel = (g.winSel + 1) % 3;
             int wa = IsKeyPressed(KEY_ENTER) ? ((g.winSel == 0) ? 1 : (g.winSel == 1 ? 2 : 3)) : 0;
-            if (isCampWin) {
-                if (IsKeyPressed(KEY_R)) wa = 2;
-                if (IsKeyPressed(KEY_ESCAPE)) wa = 3;
-                g.winAnimT += dt;
-            }
-            // Let background particles & world gently settle (paused simulation time)
+            if (IsKeyPressed(KEY_R)) wa = 2;
+            if (escPressed && g.escCooldown <= 0.0f) { wa = 3; g.escCooldown = 0.2f; }
+            g.winAnimT += dt;
             g.StepParticles(dt * 0.35f);
             g.pl.UpdateVisuals(g.lv, dt * 0.25f, 1.0f);
 
@@ -2106,30 +3083,39 @@ int main(int argc, char** argv) {
                 int w = g.lv.campaignWorld, s = g.lv.campaignSub;
                 if (wres.action == 1) {
                     if (s < 3) g.StartCampaignLevel(w, s + 1);
-                    else if (w < 3) g.StartCampaignLevel(w + 1, 0);
+                    else if (w < CAMPAIGN_WORLD_COUNT - 1) g.StartCampaignLevel(w + 1, 0);
                     else { g.campWorld = w; g.campSub = s; g.OpenCampaignSelect(); }
                 } else if (wres.action == 2) {
                     g.StartCampaignLevel(w, s);
                 } else if (wres.action == 3) {
                     int nw = w, ns = s + 1;
-                    if (ns > 3) { ns = 0; nw = (w < 3) ? (w + 1) : w; }
+                    if (ns > 3) { ns = 0; nw = (w < CAMPAIGN_WORLD_COUNT - 1) ? (w + 1) : w; }
                     g.campWorld = nw; g.campSub = ns;
                     g.OpenCampaignSelect();
                 }
             } else {
                 if (wres.action == 1) g.StartMode(g.lv.mode);
-                else if (wres.action == 2) g.StartMode((g.lv.mode + 1) % 4);
+                else if (wres.action == 2) g.StartMode((g.lv.mode + 1) % STANDALONE_MODE_COUNT);
                 else if (wres.action == 3) g.GoToMenu();
             }
             continue;
         }
 
         // ---------------- ST_PLAY ----------------
-        if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_P)) {
+        if ((escPressed && g.escCooldown <= 0.0f) || IsKeyPressed(KEY_P)) {
             g.state = ST_PAUSE; g.pauseSel = 0; g.pauseKb = false;
+            g.spaceDownPrev = false; g.pl.charging = false;
+            g.escCooldown = 0.25f;
+            g.SyncCursorState(); // Release cursor immediately so pause menu is clickable
+            g.audio.UpdateRolling(false, 0.0f, false);
+            BeginDrawing(); // ALWAYS draw & pump events (never skip EndDrawing!)
+            g.DrawSceneWorld(g.cam, g.pl.GetFocusPoint());
+            g.ui.DrawPauseMenu(g.save, g.pauseKb, g.pauseSel, GetScreenWidth(), GetScreenHeight(), g.lv.IsCampaign());
+            g.ui.UpdateAndDrawToasts(dt, GetScreenWidth(), GetScreenHeight());
+            EndDrawing();
             continue;
         }
-        // Mouse wheel camera distance zoom
+        // Mouse wheel camera distance zoom (works in both mouse modes)
         float mw = GetMouseWheelMove();
         if (mw != 0.0f) g.camDistMul = Clampf(g.camDistMul - mw * 0.08f, 0.62f, 1.8f);
         if (IsKeyPressed(KEY_C)) { g.save.camStyle = (g.save.camStyle == 0) ? 1 : 0; g.save.SaveToDisk(); }
@@ -2145,13 +3131,10 @@ int main(int argc, char** argv) {
         if (!spaceDown && g.spaceDownPrev) {
             double heldWall = nowS - g.spaceClock;
             if (heldWall < 0.0) heldWall = 0.0;
-            // Capture release IMMEDIATELY, before any physics accumulator delay
             g.pl.QueueJumpRelease((float)heldWall);
-            // Run one physics substep in this very same render frame so jump velocity applies before drawing -> 0-frame latency!
             in.spaceHeld = false;
             AdvancePhysicsSubstep(g, in);
             g.runTime += FIXED_DT;
-            // Keep accumulator fractional phase without double-stepping time
             g.accum = std::max(0.0f, g.accum - FIXED_DT * 0.5f);
             in.resetPressed = false; in.sPressed = false; in.dashPressed = false; in.interactPressed = false;
         }
@@ -2163,47 +3146,67 @@ int main(int argc, char** argv) {
         if (g.state == ST_PLAY) {
             float alpha = Clampf(g.accum / FIXED_DT, 0.0f, 1.0f);
             g.pl.UpdateVisuals(g.lv, dt, alpha);
-            g.HandleEvents();
-            // Cheese Rush golden ribbon trail + subtle speed sparkle
-            if (g.pl.rushTimer > 0.0f) {
-                g.rushTrailClock += dt;
-                while (g.rushTrailClock > 0.028f) {
-                    g.rushTrailClock -= 0.028f;
-                    Vector3 back = {g.pl.pos.x, g.pl.pos.y - WHEEL_R * 0.5f, g.pl.pos.z};
-                    g.SpawnBurst(back, (g.pl.trickTimer > 0 && ((int)(g.rushTrailClock * 1000)) % 2 == 0) ? CColor(255, 240, 160) : CColor(255, 205, 70), 2, 1.6f, true, 0.075f);
+            g.HandleEvents(); // consumes pl.events & lv.mechEvents; EV_WIN sets state=ST_WIN
+            if (g.state == ST_PLAY && !g.lv.IsCampaign() && g.lv.mode == 4) {
+                // Time Attack: countdown bank drains; stars/rings/checkpoints refill it (in HandleEvents)
+                g.timeBank -= dt;
+                if (g.timeBank <= 0.0f) {
+                    g.audio.PlayFall();
+                    g.StartMode(4);
+                    g.ui.PushToast("秒表归零！挑战失败，已自动重新开局（吃星+0.6s、穿环+2.5s、检查点+5s）", CColor(255, 140, 110));
                 }
+            } else if (g.state == ST_PLAY && !g.lv.IsCampaign() && g.lv.mode == 5) {
+                g.UpdatePursuit(dt); // Giant runaway cheese wheel chases player
             }
-            // Mid-air backflip golden star burst & landing celebration handled via trick transitions
-            if (g.pl.trickActive) {
-                g.trickFxClock += dt;
-                if (g.pl.trickTimer > g.pl.TRICK_DUR * 0.85f && g.trickFxClock > 0.08f) {
-                    g.trickFxClock = 0.0f;
-                    g.SpawnBurst(g.pl.pos, CColor(255, 225, 110), 18, 3.8f, true, 0.08f);
-                    g.SpawnBurst(g.pl.pos, CColor(255, 120, 120), 10, 3.2f, false, 0.07f);
-                    g.SpawnBurst(g.pl.pos, CColor(120, 220, 255), 10, 3.2f, false, 0.07f);
-                    g.ui.PushToast("空中后空翻！", CColor(255, 224, 110));
+            if (g.state == ST_PLAY) {
+                if (g.pl.rushTimer > 0.0f) {
+                    g.rushTrailClock += dt;
+                    while (g.rushTrailClock > 0.028f) {
+                        g.rushTrailClock -= 0.028f;
+                        Vector3 back = {g.pl.pos.x, g.pl.pos.y - WHEEL_R * 0.5f, g.pl.pos.z};
+                        g.SpawnBurst(back, CColor(255, 205, 70), 2, 1.6f, true, 0.075f);
+                    }
+                }
+                if (g.pl.trickActive && g.pl.trickTimer > g.pl.TRICK_DUR * 0.85f) {
+                    g.trickFxClock += dt;
+                    if (g.trickFxClock > 0.08f) {
+                        g.trickFxClock = 0.0f;
+                        g.SpawnBurst(g.pl.pos, CColor(255, 225, 110), 16, 3.6f, true, 0.08f);
+                    }
                 }
             }
         }
         g.StepParticles(dt);
         g.UpdateChaseCam(dt);
-        g.audio.UpdateRolling(g.pl.state == Player::RIDE && g.pl.onGround,
+        g.audio.UpdateRolling(g.state == ST_PLAY && g.pl.state == Player::RIDE && g.pl.onGround,
                               std::hypot(g.pl.vel.x, g.pl.vel.z) / 9.2f, g.pl.charging);
 
-        BeginDrawing();
-        g.DrawSceneWorld(g.cam, g.pl.GetFocusPoint());
-        int W = GetScreenWidth(), H = GetScreenHeight();
-        // Keep classic mode HUD pure like original (only keycaps + charge pie); show compact toast line for abilities
-        if (g.lv.IsCampaign()) g.ui.DrawCampaignHud(g.lv, g.pl, g.runTime, W, H);
-        else if (g.lv.mode != 0) g.ui.DrawModeHud(g.pl, g.lv, g.runTime, W, H);
-        g.ui.DrawPlayExtras(g.pl, g.save.showFps, GetFPS(), g.save.graphicsQuality, W, H);
-        g.ui.DrawBottomKeycaps(g.pl, in, dt, W, H);
-        g.ui.DrawChargePie(g.cam, g.pl, W, H, dt, false, -1.0f);
-        g.ui.UpdateAndDrawToasts(dt, W, H);
-        EndDrawing();
+        if (g.state == ST_PLAY) {
+            BeginDrawing();
+            g.DrawSceneWorld(g.cam, g.pl.GetFocusPoint());
+            int W = GetScreenWidth(), H = GetScreenHeight();
+            if (g.lv.IsCampaign()) g.ui.DrawCampaignHud(g.lv, g.pl, g.runTime, W, H);
+            else if (g.lv.mode != 0) g.ui.DrawModeHud(g.pl, g.lv, g.runTime, W, H);
+            if (!g.lv.IsCampaign() && g.lv.mode == 4) g.ui.DrawSpecialModeHud(4, g.timeBank, 0.0f, g.pl, W, H);
+            if (!g.lv.IsCampaign() && g.lv.mode == 5) g.ui.DrawSpecialModeHud(5, 0.0f, std::max(0.0f, g.pursuitZ - g.pl.pos.z), g.pl, W, H);
+            g.ui.DrawGearAndMouseBadge(g.pl, g.mouseLookMode, W, H);
+            g.ui.DrawPlayExtras(g.pl, g.save.showFps, GetFPS(), g.save.graphicsQuality, W, H);
+            g.ui.DrawBottomKeycaps(g.pl, in, dt, W, H);
+            g.ui.DrawChargePie(g.cam, g.pl, W, H, dt, false, -1.0f);
+            g.ui.UpdateAndDrawToasts(dt, W, H);
+            EndDrawing();
+        } else {
+            // State transitioned to ST_WIN inside HandleEvents this frame -> still draw one clean frame to pump window messages
+            BeginDrawing();
+            g.DrawSceneWorld(g.cam, g.pl.GetFocusPoint());
+            EndDrawing();
+        }
     }
 
 QUIT_ALL:
+    sysin::SetMouseLookActive(false);
+    sysin::Shutdown();
+    if (g.cursorCaptured) { EnableCursor(); g.cursorCaptured = false; }
     g.save.SaveToDisk();
     g.UnloadGraphics();
     g.audio.Unload();

@@ -20,29 +20,56 @@ struct SaveData {
     int campStars[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     float campBestTime[16] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
     int campBestCollect[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    bool campAllUnlocked = false;   // U toggle: unlock all 16 sub-levels freely
+    bool campAllUnlocked = false;   // U toggle: unlock all 32 sub-levels freely
     bool showFps = true;            // F3 toggle: corner FPS badge
     int graphicsQuality = 2;        // F2 cycle: 2=极致 1=均衡 0=流畅 (0 disables shadow pass)
 
+    // === v3.2 extension: strictly appended at tail so every legacy byte offset is unchanged ===
+    int campStarsExt[16] = {0};
+    float campBestTimeExt[16] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+    int campBestCollectExt[16] = {0};
+    float bestTimeExtra[2] = {-1.0f, -1.0f}; // mode 4 (限时) & mode 5 (巨轮追逐) best clear seconds
+    int bestStarsExtra[2] = {0, 0};
+    int bestRingsExtra[2] = {0, 0};
+
+    int& CampStarRef(int idx) { return idx < 16 ? campStars[idx] : campStarsExt[idx - 16]; }
+    int CampStarRef(int idx) const { return idx < 16 ? campStars[idx] : campStarsExt[idx - 16]; }
+    float& CampBestTimeRef(int idx) { return idx < 16 ? campBestTime[idx] : campBestTimeExt[idx - 16]; }
+    float CampBestTimeRef(int idx) const { return idx < 16 ? campBestTime[idx] : campBestTimeExt[idx - 16]; }
+    int& CampBestCollectRef(int idx) { return idx < 16 ? campBestCollect[idx] : campBestCollectExt[idx - 16]; }
+    int CampBestCollectRef(int idx) const { return idx < 16 ? campBestCollect[idx] : campBestCollectExt[idx - 16]; }
+    float& BestTimeRef(int m) { return m < 4 ? bestTime[m] : bestTimeExtra[m - 4]; }
+    float BestTimeRef(int m) const { return m < 4 ? bestTime[m] : bestTimeExtra[m - 4]; }
+    int& BestStarsRef(int m) { return m < 4 ? bestStars[m] : bestStarsExtra[m - 4]; }
+    int BestStarsRef(int m) const { return m < 4 ? bestStars[m] : bestStarsExtra[m - 4]; }
+    int& BestRingsRef(int m) { return m < 4 ? bestRings[m] : bestRingsExtra[m - 4]; }
+    int BestRingsRef(int m) const { return m < 4 ? bestRings[m] : bestRingsExtra[m - 4]; }
+
     bool IsCampUnlocked(int w, int s) const {
-        if (w < 0 || w > 3 || s < 0 || s > 3) return false;
+        if (w < 0 || w >= CAMPAIGN_WORLD_COUNT || s < 0 || s >= 4) return false;
         if (campAllUnlocked) return true;
         return (campUnlocked & (1u << (w * 4 + s))) != 0;
     }
     int TotalCampStars() const {
         int t = 0;
-        for (int i = 0; i < 16; ++i) t += (campStars[i] < 0 ? 0 : (campStars[i] > 3 ? 3 : campStars[i]));
+        for (int i = 0; i < CAMPAIGN_TOTAL_SUBS; ++i) {
+            int v = CampStarRef(i);
+            t += (v < 0 ? 0 : (v > 3 ? 3 : v));
+        }
         return t;
     }
     int WorldCampStars(int w) const {
-        if (w < 0 || w > 3) return 0;
+        if (w < 0 || w >= CAMPAIGN_WORLD_COUNT) return 0;
         int t = 0;
-        for (int s = 0; s < 4; ++s) t += (campStars[w * 4 + s] < 0 ? 0 : (campStars[w * 4 + s] > 3 ? 3 : campStars[w * 4 + s]));
+        for (int s = 0; s < 4; ++s) {
+            int v = CampStarRef(w * 4 + s);
+            t += (v < 0 ? 0 : (v > 3 ? 3 : v));
+        }
         return t;
     }
     int UnlockedCampCount() const {
         int c = 0;
-        for (int w = 0; w < 4; ++w) for (int s = 0; s < 4; ++s) if (IsCampUnlocked(w, s)) ++c;
+        for (int w = 0; w < CAMPAIGN_WORLD_COUNT; ++w) for (int s = 0; s < 4; ++s) if (IsCampUnlocked(w, s)) ++c;
         return c;
     }
 
@@ -89,6 +116,10 @@ public:
     MenuResult DrawCampaignSelect(const SaveData& save, int world, int sub, float t, int W, int H);
     void DrawCampaignHud(const Level& lv, const Player& p, float runTime, int W, int H);
     void DrawPlayExtras(const Player& p, bool showFps, int fps, int quality, int W, int H);
+    // v3.2: Time-attack countdown bar (mode 4), pursuit giant-wheel distance bar (mode 5)
+    void DrawSpecialModeHud(int mode, float timeBank, float pursuitDist, const Player& pl, int W, int H);
+    // v3.2: Mouse look/cursor mode badge (MMB switch), shield charges & glider fuel bars, ice-surface warning
+    void DrawGearAndMouseBadge(const Player& p, bool mouseLookMode, int W, int H);
     PauseResult DrawCampaignWinScreen(const Player& p, float runTime, int world, int sub, bool newRecord, const char* unlockMsg, int kbSel, float winAnimT, int W, int H);
     PauseResult DrawPauseMenu(const SaveData& save, bool kbActive, int kbSel, int W, int H, bool campaign = false);
     PauseResult DrawWinScreen(const Player& p, float runTime, int mode, const SaveData& save, bool newRecord, int kbSel, int W, int H);

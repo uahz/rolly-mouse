@@ -98,6 +98,7 @@ set(ROLLY_SOURCES
     src/mesh_builder.cpp
     src/audio.cpp
     src/ui.cpp
+    src/sys_input.cpp
     src/baked_res.cpp)
 
 if(WIN32 OR MINGW)
@@ -105,7 +106,7 @@ if(WIN32 OR MINGW)
     list(APPEND ROLLY_SOURCES icon.rc)
     add_executable(rolly_mouse WIN32 ${ROLLY_SOURCES} ${ROLLY_RES_OBJS})
     target_link_libraries(rolly_mouse PRIVATE ${ROLLY_RAYLIB_TARGET}
-        opengl32 gdi32 winmm user32 kernel32 shell32)
+        opengl32 gdi32 winmm imm32 user32 kernel32 shell32)
     if(MINGW)
         target_link_options(rolly_mouse PRIVATE -static -static-libgcc -static-libstdc++)
     endif()

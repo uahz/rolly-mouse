@@ -1,0 +1,30 @@
+# Build directories & objects
+/build/
+/build_*/
+/build_cmake/
+/cmake-build-*/
+*.o
+*.obj
+*.a
+*.dll
+
+# Outputs
+/dist/
+/奶酪轮上的小鼠.exe
+/third_party/
+selftest_report.txt
+bench_report.txt
+shots*/
+*.zip
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# IDE / OS
+.vscode/
+.idea/
+.vs/
+.DS_Store
+Thumbs.db
